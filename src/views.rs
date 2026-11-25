@@ -117,13 +117,14 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Intent> {
     confirm(app, &ctx, &pal, &mut out);
     quit_ask(app, &ctx, &pal, &mut out);
     rename(app, &ctx, &pal, &mut out);
+    pdf_password(app, &ctx, &pal, &mut out);
     palette(app, &ctx, &pal, &mut out);
     toast(app, &ctx, &pal);
     out
 }
 
 fn keyboard(app: &mut App, ctx: &egui::Context, out: &mut Vec<Intent>) {
-    let modal = app.confirm.is_some() || app.palette_open || app.rename.is_some() || app.quit_ask;
+    let modal = app.confirm.is_some() || app.palette_open || app.rename.is_some() || app.quit_ask || app.pdf_ask.is_some();
     let typing = ctx.text_edit_focused();
     if !modal && !typing {
         ctx.memory_mut(|m| {
@@ -156,6 +157,7 @@ fn keyboard(app: &mut App, ctx: &egui::Context, out: &mut Vec<Intent>) {
         let keys: &[(Modifiers, Key, Intent)] = &[
             (Modifiers::COMMAND | Modifiers::SHIFT, Key::N, Intent::NewNotebook),
             (Modifiers::COMMAND, Key::N, Intent::NewNote(None)),
+            (Modifiers::COMMAND, Key::O, Intent::OpenPdf),
             (Modifiers::COMMAND, Key::E, Intent::Export(id.clone())),
             (Modifiers::COMMAND, Key::B, Intent::ToggleSidebar),
             (Modifiers::COMMAND, Key::F, Intent::FocusSearch),
@@ -287,6 +289,13 @@ fn toolbar(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
         if bar_icon(ui, "\u{f0c7}", unsaved, false, pal, if unsaved { "Save (Ctrl+S)" } else { "Saved" }).clicked() {
             out.push(Intent::Save);
         }
+        ui.add_space(4.0);
+        let tip = "Open a PDF to write on (Ctrl+O)";
+        // With its name where there's room.
+        let pdf = if full.width() > 560.0 { ui.add(primary("\u{f1c1}  Open PDF", pal).min_size(vec2(0.0, 32.0))).on_hover_text(tip) } else { bar_icon(ui, "\u{f1c1}", true, false, pal, tip) };
+        if pdf.clicked() {
+            out.push(Intent::OpenPdf);
+        }
     });
     ui.scope_builder(UiBuilder::new().max_rect(full).layout(Layout::right_to_left(Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -334,8 +343,11 @@ fn more_menu(app: &App, ui: &mut Ui, id: &str, pal: &Palette, out: &mut Vec<Inte
     if ui.button("\u{f065}  Show all of the note (Ctrl+Shift+0)").clicked() {
         out.push(Intent::PageZoom(None));
     }
+    if ui.button("\u{f01e}  Turn the page right").on_hover_text("Or twist two fingers on it").clicked() {
+        out.push(Intent::Turn(Some(std::f32::consts::FRAC_PI_2)));
+    }
     ui.separator();
-    if ui.radio(app.prefs.finger_draws, "Draw with fingers too").on_hover_text("Off: fingers scroll and zoom, the pen draws").clicked() {
+    if ui.radio(app.prefs.finger_draws, "Draw with fingers too").on_hover_text("Off: fingers scroll, zoom and turn the page, the pen draws").clicked() {
         out.push(Intent::ToggleFinger);
     }
     if ui.radio(app.prefs.pressure, "Pen pressure").clicked() {
@@ -530,7 +542,7 @@ fn tool_palette(app: &mut App, ctx: &egui::Context, canvas: Rect, pal: &Palette,
                                 if chip(ui, "Pixel eraser", !p.erase_whole, pal, "Erase only where you rub") && p.erase_whole {
                                     out.push(Intent::ToggleEraseWhole);
                                 }
-                                if chip(ui, "Object eraser", p.erase_whole, pal, "Touching a stroke erases all of it") && !p.erase_whole {
+                                if chip(ui, "Object eraser", p.erase_whole, pal, "Touching a stroke erases all of it. The pen's own eraser still rubs out only what it touches") && !p.erase_whole {
                                     out.push(Intent::ToggleEraseWhole);
                                 }
                             }
@@ -690,7 +702,7 @@ fn note_tiles(app: &App, ui: &mut Ui, list: &[usize], pal: &Palette, out: &mut V
             // The name on top of the picture.
             let band = Rect::from_min_size(tile.min, vec2(w, 30.0));
             let shot = Rect::from_min_max(pos2(tile.left() + 6.0, band.bottom()), tile.max - vec2(6.0, 6.0));
-            if !crate::canvas::paint_thumbnail(p, &n.pages[0], sheet, shot) {
+            if !crate::canvas::paint_thumbnail(p, &n.pages[0], sheet, shot, &mut app.pdf.borrow_mut()) {
                 p.text(shot.center(), Align2::CENTER_CENTER, "No writing yet", prop(11.0), pal.overlay0);
             }
             p.rect_filled(band, CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 }, pal.surface0.gamma_multiply(0.92));
@@ -950,6 +962,46 @@ fn rename(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
         let (w, t) = app.rename.take().unwrap();
         if ok {
             out.push(Intent::RenameNow(w, t));
+        }
+    }
+}
+
+/// A protected PDF's password; only used to open it, never kept.
+fn pdf_password(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Intent>) {
+    let Some((path, text, wrong)) = &mut app.pdf_ask else { return };
+    let mut result: Option<bool> = None;
+    let resp = egui::Modal::new(Id::unique("pdf-password")).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.heading("This PDF has a password");
+        ui.add_space(6.0);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        ui.label(RichText::new(format!("Type the password of {name}. Oxinotes doesn't keep it, but the note made from the PDF, and its export, are not protected.")).color(pal.subtext0));
+        if *wrong {
+            ui.label(RichText::new("That password didn't work.").color(pal.red));
+        }
+        ui.add_space(8.0);
+        let r = ui.add(egui::TextEdit::singleline(text).password(true).hint_text("Password").desired_width(f32::INFINITY));
+        r.request_focus();
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !text.is_empty() {
+            result = Some(true);
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!text.is_empty(), primary("Open", pal)).clicked() {
+                result = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                result = Some(false);
+            }
+        });
+    });
+    if resp.should_close() && result.is_none() {
+        result = Some(false);
+    }
+    if let Some(ok) = result {
+        let (path, text, _) = app.pdf_ask.take().unwrap();
+        if ok {
+            out.push(Intent::PdfPassword(path, text));
         }
     }
 }

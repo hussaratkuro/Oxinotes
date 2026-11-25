@@ -1,6 +1,6 @@
 //! Stylus input straight from the compositor through the Wayland tablet
 //! protocol, on the window's own connection: position, pressure, the eraser
-//! end and the side button. The window toolkit only sees a pen as a mouse, so
+//! and the side buttons (one is a left click, the other the eraser). The window toolkit only sees a pen as a mouse, so
 //! without this there is no pressure. Elsewhere (X11, other systems) the pen
 //! keeps working as a mouse.
 
@@ -25,7 +25,7 @@ pub struct PenEvent {
     pub x: f32,
     pub y: f32,
     pub pressure: f32,
-    /// The eraser end is down, or the side button is held.
+    /// The eraser end is down, or the eraser button is held.
     pub eraser: bool,
 }
 
@@ -92,21 +92,66 @@ mod linux {
         zwp_tablet_v2::ZwpTabletV2,
     };
 
-    /// Linux input codes of the pen's side buttons.
+    /// Linux input codes of the pen's side buttons: the first is a left click, the
+    /// second the eraser. A real eraser button shows up as an eraser tool instead.
     const BTN_STYLUS: u32 = 0x14b;
     const BTN_STYLUS2: u32 = 0x14c;
 
     #[derive(Default)]
     struct Tool {
         eraser_end: bool,
-        button: bool,
+        click: bool,
+        eraser_button: bool,
         near: bool,
         down: bool,
         sent_down: bool,
         x: f32,
         y: f32,
         pressure: f32,
-        left: bool,
+    }
+
+    impl Tool {
+        fn button(&mut self, code: u32, held: bool) {
+            match code {
+                BTN_STYLUS => self.click = held,
+                BTN_STYLUS2 => self.eraser_button = held,
+                _ => {}
+            }
+        }
+        /// The tip touches, or the click button is held in the air.
+        fn pressed(&self) -> bool {
+            self.down || self.click
+        }
+        fn erasing(&self) -> bool {
+            self.eraser_end || self.eraser_button
+        }
+        fn report(&self, phase: Phase) -> PenEvent {
+            // A pen that reports no pressure still draws at the chosen width.
+            let pressure = if self.pressure > 0.0 { self.pressure.max(0.02) } else { 0.5 };
+            PenEvent { phase, x: self.x, y: self.y, pressure, eraser: self.erasing() }
+        }
+        fn gone(&mut self) {
+            (self.near, self.down, self.click, self.eraser_button) = (false, false, false, false);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn side_buttons() {
+            let mut t = Tool::default();
+            t.button(BTN_STYLUS, true);
+            assert!(t.pressed() && !t.erasing(), "the first button clicks and never erases");
+            t.button(BTN_STYLUS, false);
+            t.button(BTN_STYLUS2, true);
+            assert!(!t.pressed() && t.erasing(), "the second erases, only once the tip touches");
+            t.gone();
+            assert!(!t.pressed() && !t.erasing(), "nothing stays held when the pen leaves");
+            t.eraser_end = true;
+            assert!(t.erasing(), "a real eraser keeps erasing");
+        }
     }
 
     struct State {
@@ -280,6 +325,17 @@ mod linux {
         fn event(state: &mut Self, tool: &ZwpTabletToolV2, event: zwp_tablet_tool_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
             use zwp_tablet_tool_v2::Event as E;
             let id = tool.id();
+            // A pen that goes away says so at once, or its palm rejection would stay on.
+            if matches!(event, E::Removed | E::ProximityOut) {
+                let t = state.tools.entry(id.clone()).or_default();
+                t.gone();
+                if std::mem::take(&mut t.sent_down) {
+                    state.tx.send(t.report(Phase::Up)).ok();
+                }
+                state.tx.send(t.report(Phase::Leave)).ok();
+                t.pressure = 0.0;
+                state.ctx.request_repaint();
+            }
             if matches!(event, E::Removed) {
                 state.tools.remove(&id);
                 tool.destroy();
@@ -288,15 +344,7 @@ mod linux {
             let t = state.tools.entry(id).or_default();
             match event {
                 E::Type { tool_type } => t.eraser_end = matches!(tool_type, WEnum::Value(zwp_tablet_tool_v2::Type::Eraser)),
-                E::ProximityIn { .. } => {
-                    t.near = true;
-                    t.left = false;
-                }
-                E::ProximityOut => {
-                    t.near = false;
-                    t.down = false;
-                    t.left = true;
-                }
+                E::ProximityIn { .. } => t.near = true,
                 E::Down { .. } => t.down = true,
                 E::Up => t.down = false,
                 E::Motion { x, y } => {
@@ -304,30 +352,21 @@ mod linux {
                     t.y = y as f32;
                 }
                 E::Pressure { pressure } => t.pressure = pressure as f32 / 65535.0,
-                E::Button { button, state: s, .. } if button == BTN_STYLUS || button == BTN_STYLUS2 => {
-                    t.button = matches!(s, WEnum::Value(zwp_tablet_tool_v2::ButtonState::Pressed));
-                }
+                E::Button { button, state: s, .. } => t.button(button, matches!(s, WEnum::Value(zwp_tablet_tool_v2::ButtonState::Pressed))),
                 E::Frame { .. } => {
                     let send = |phase: Phase, t: &Tool| {
-                        // A pen that reports no pressure still draws at the chosen width.
-                        let pressure = if t.pressure > 0.0 { t.pressure.max(0.02) } else { 0.5 };
-                        state.tx.send(PenEvent { phase, x: t.x, y: t.y, pressure, eraser: t.eraser_end || t.button }).ok();
+                        state.tx.send(t.report(phase)).ok();
                     };
-                    if t.down && !t.sent_down {
+                    if t.pressed() && !t.sent_down {
                         send(Phase::Down, t);
-                    } else if !t.down && t.sent_down {
+                    } else if !t.pressed() && t.sent_down {
                         send(Phase::Up, t);
-                    } else if t.down {
+                    } else if t.pressed() {
                         send(Phase::Move, t);
                     } else if t.near {
                         send(Phase::Hover, t);
                     }
-                    t.sent_down = t.down;
-                    if t.left {
-                        send(Phase::Leave, t);
-                        t.left = false;
-                        t.pressure = 0.0;
-                    }
+                    t.sent_down = t.pressed();
                     state.ctx.request_repaint();
                 }
                 _ => {}

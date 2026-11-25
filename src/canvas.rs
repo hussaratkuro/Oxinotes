@@ -5,8 +5,10 @@
 
 use crate::app::{App, Gesture, Intent, Selection, Source, Tool};
 use crate::doc::{self, Page, Paper, Stroke, TextBox};
+use crate::pdf::{Shown, Textures};
 use crate::pen::Phase;
 use crate::theme::Palette;
+use eframe::egui::emath::Rot2;
 use eframe::egui::{self, epaint, pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Mesh, Painter, Pos2, Rect, RichText, Sense, Ui, Vec2};
 
 /// The page every note writes on.
@@ -18,19 +20,26 @@ pub struct Map {
     rect: Rect,
     off: Vec2,
     z: f32,
+    /// How the sheet is turned.
+    rot: Rot2,
 }
 
 impl Map {
     fn screen(&self, x: f32, y: f32) -> Pos2 {
-        self.rect.min + (vec2(x, y) - self.off) * self.z
+        self.rect.min + self.rot * (vec2(x, y) - self.off) * self.z
     }
     fn local(&self, s: Pos2) -> Pos2 {
-        let d = self.off + (s - self.rect.min) / self.z;
+        let d = self.off + self.rot.inverse() * (s - self.rect.min) / self.z;
         pos2(d.x, d.y)
     }
     /// The part of the sheet on screen.
     fn visible(&self) -> Rect {
-        Rect::from_min_max(self.local(self.rect.min), self.local(self.rect.max))
+        let r = self.rect;
+        Rect::from_points(&[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].map(|c| self.local(c)))
+    }
+    /// A sheet rectangle's corners on screen.
+    fn corners(&self, r: Rect) -> [Pos2; 4] {
+        [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].map(|c| self.screen(c.x, c.y))
     }
 }
 
@@ -40,11 +49,20 @@ pub struct Sheet {
     pub bg: Color32,
     pub rule: Color32,
     pub text: Color32,
+    /// How strongly the highlighter covers what's under it.
+    marker: u8,
 }
 
 impl Sheet {
     pub fn of(pal: &Palette) -> Self {
-        Self { bg: pal.base, rule: pal.surface0, text: pal.text }
+        Self { bg: pal.base, rule: pal.surface0, text: pal.text, marker: 150 }
+    }
+    /// The colours for writing that starts here: black, and a thinner highlighter, on a PDF's page.
+    fn at(self, page: &Page, x: f32, y: f32) -> Self {
+        if page.on_pdf(x, y) { Self { text: Color32::BLACK, marker: 95, ..self } } else { self }
+    }
+    fn of_stroke(self, page: &Page, s: &Stroke) -> Self {
+        s.pts.first().map_or(self, |p| self.at(page, p[0], p[1]))
     }
     /// The automatic ink is the theme's text colour; other colours stay as chosen.
     pub fn ink(&self, c: [u8; 4]) -> Color32 {
@@ -52,8 +70,7 @@ impl Sheet {
     }
 }
 
-fn marker_color(c: Color32) -> Color32 {
-    let a = 150;
+fn marker_color(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
@@ -62,7 +79,7 @@ fn paint_stroke(p: &Painter, s: &Stroke, sheet: Sheet, z: f32, pressure: bool, m
     let col = sheet.ink(s.color);
     if s.marker {
         let pts: Vec<Pos2> = s.pts.iter().map(|q| map(q[0], q[1])).collect();
-        let c = marker_color(col);
+        let c = marker_color(col, sheet.marker);
         if pts.len() == 1 {
             p.circle_filled(pts[0], s.width * z / 2.0, c);
         } else {
@@ -123,29 +140,33 @@ fn paint_stroke(p: &Painter, s: &Stroke, sheet: Sheet, z: f32, pressure: bool, m
     p.circle_filled(pts[n - 1].0, pts[n - 1].1, col);
 }
 
-fn paint_text(p: &Painter, t: &TextBox, sheet: Sheet, z: f32, at: Pos2) {
-    p.text(at, Align2::LEFT_TOP, &t.text, FontId::proportional(t.size * z), sheet.ink(t.color));
+fn paint_text(p: &Painter, t: &TextBox, sheet: Sheet, map: &Map) {
+    let galley = p.layout_no_wrap(t.text.clone(), FontId::proportional(t.size * map.z), sheet.ink(t.color));
+    p.add(epaint::TextShape::new(map.screen(t.pos[0], t.pos[1]), galley, sheet.ink(t.color)).with_angle(map.rot.angle()));
 }
 
 /// A small picture of a note for the notes tiles: its paper and writing,
 /// shrunk to fit `area`, top-aligned like the start of a page. Returns false
 /// when nothing is written yet.
-pub fn paint_thumbnail(p: &Painter, page: &Page, sheet: Sheet, area: Rect) -> bool {
+pub fn paint_thumbnail(p: &Painter, page: &Page, sheet: Sheet, area: Rect, pdf: &mut Textures) -> bool {
     let p = p.with_clip_rect(area.intersect(p.clip_rect()));
-    let Some(b) = page.bounds().map(|b| b.expand(16.0)) else {
-        paint_paper(&p, page.paper, sheet, &Map { rect: area, off: Vec2::ZERO, z: 0.35 });
+    // A PDF's tile shows its first page.
+    let Some(b) = page.pdf.first().map(|f| f.rect()).or_else(|| page.bounds()).map(|b| b.expand(16.0)) else {
+        paint_paper(&p, page.paper, sheet, &Map { rect: area, off: Vec2::ZERO, z: 0.35, rot: Rot2::IDENTITY });
         return false;
     };
     // Never larger than a third of real size, so a short note still reads as a note.
     let z = (area.width() / b.width()).min(area.height() / b.height()).min(0.34);
     let off = vec2(b.min.x - (area.width() / z - b.width()) / 2.0, b.min.y);
-    let map = Map { rect: area, off, z };
+    let map = Map { rect: area, off, z, rot: Rot2::IDENTITY };
     paint_paper(&p, page.paper, sheet, &map);
+    paint_pdf(&p, page, &map, pdf);
     for marker in [true, false] {
         for s in page.strokes.iter().filter(|s| s.marker == marker) {
             let pts: Vec<Pos2> = s.pts.iter().step_by(2).chain(s.pts.last()).map(|q| map.screen(q[0], q[1])).collect();
-            let col = sheet.ink(s.color);
-            let col = if marker { marker_color(col) } else { col };
+            let st = sheet.of_stroke(page, s);
+            let col = st.ink(s.color);
+            let col = if marker { marker_color(col, st.marker) } else { col };
             let w = (if marker { s.width } else { s.width * 1.1 } * z).max(0.8);
             if pts.len() < 2 {
                 p.circle_filled(pts[0], w / 2.0, col);
@@ -155,7 +176,7 @@ pub fn paint_thumbnail(p: &Painter, page: &Page, sheet: Sheet, area: Rect) -> bo
         }
     }
     for t in page.texts.iter().filter(|t| t.size * z >= 3.0) {
-        paint_text(&p, t, sheet, z, map.screen(t.pos[0], t.pos[1]));
+        paint_text(&p, t, sheet.at(page, t.pos[0], t.pos[1]), &map);
     }
     true
 }
@@ -170,7 +191,6 @@ fn paint_paper(p: &Painter, paper: Paper, sheet: Sheet, map: &Map) {
         step *= 5.0;
     }
     let vis = map.visible();
-    let rect = map.rect;
     if r.dots {
         let rad = (0.9 * z).clamp(0.7, 2.0);
         for y in doc::grid(vis.min.y, vis.max.y, step) {
@@ -182,20 +202,43 @@ fn paint_paper(p: &Painter, paper: Paper, sheet: Sheet, map: &Map) {
     }
     let line = epaint::Stroke::new(1.0, sheet.rule);
     for y in doc::grid(vis.min.y, vis.max.y, step) {
-        let sy = map.screen(0.0, y).y;
-        p.line_segment([pos2(rect.left(), sy), pos2(rect.right(), sy)], line);
+        p.line_segment([map.screen(vis.min.x, y), map.screen(vis.max.x, y)], line);
     }
     if r.cols {
         for x in doc::grid(vis.min.x, vis.max.x, step) {
-            let sx = map.screen(x, 0.0).x;
-            p.line_segment([pos2(sx, rect.top()), pos2(sx, rect.bottom())], line);
+            p.line_segment([map.screen(x, vis.min.y), map.screen(x, vis.max.y)], line);
         }
     }
 }
 
-fn dashed_rect(p: &Painter, r: Rect, color: Color32) {
+/// The pages of an opened PDF, under the writing.
+fn paint_pdf(p: &Painter, page: &Page, map: &Map, pdf: &mut Textures) {
+    let vis = map.visible();
+    for f in page.pdf.iter().filter(|f| f.rect().intersects(vis)) {
+        let c = map.corners(f.rect());
+        // An edge, so pages show on a white theme too.
+        p.add(egui::Shape::convex_polygon(c.to_vec(), Color32::WHITE, epaint::PathStroke::new(2.0, Color32::from_gray(170))));
+        match pdf.get(p.ctx(), &f.file, f.rect().width(), f.rect().width() * map.z * p.ctx().pixels_per_point()) {
+            Shown::Picture(id) => {
+                let mut m = Mesh::with_texture(id);
+                for (pos, uv) in c.into_iter().zip([pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)]) {
+                    m.vertices.push(epaint::Vertex { pos, uv, color: Color32::WHITE });
+                }
+                m.add_triangle(0, 1, 2);
+                m.add_triangle(0, 2, 3);
+                p.add(egui::Shape::mesh(m));
+            }
+            Shown::Missing => {
+                p.text(c[0] + (c[2] - c[0]) / 2.0, Align2::CENTER_CENTER, "This page's picture is missing", FontId::proportional((16.0 * map.z).max(6.0)), Color32::DARK_GRAY);
+            }
+            Shown::Loading => {}
+        }
+    }
+}
+
+fn dashed_outline(p: &Painter, c: [Pos2; 4], color: Color32) {
     let s = epaint::Stroke::new(1.5, color);
-    let c = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    let c = [c[0], c[1], c[2], c[3], c[0]];
     p.extend(egui::Shape::dashed_line(&c, s, 6.0, 4.0));
 }
 
@@ -222,56 +265,67 @@ pub fn show(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
     let rect = ui.available_rect_before_wrap();
     let resp = ui.interact(rect, Id::unique("canvas"), Sense::click_and_drag());
     let ctx = ui.ctx().clone();
-    let modal = app.confirm.is_some() || app.rename.is_some() || app.palette_open || app.quit_ask;
+    let modal = app.confirm.is_some() || app.rename.is_some() || app.palette_open || app.quit_ask || app.pdf_ask.is_some();
 
     if app.view.fit || app.view.show_all {
         let v = &mut app.view;
+        let first = app.lib.notes.iter().find(|n| n.id == app.cur).and_then(|n| n.pages[SHEET].pdf.first().map(|f| f.rect()));
         match (app.lib.notes.iter().find(|n| n.id == app.cur).and_then(|n| n.pages[SHEET].bounds()), v.show_all) {
             (Some(b), true) => {
-                v.zoom = (rect.width() / (b.width() + 80.0)).min(rect.height() / (b.height() + 120.0)).clamp(0.1, 2.0);
-                v.off = b.center().to_vec2() - rect.size() / 2.0 / v.zoom;
+                let t = b.rotate_bb(v.turned());
+                v.zoom = (rect.width() / (t.width() + 80.0)).min(rect.height() / (t.height() + 120.0)).clamp(0.1, 2.0);
+                v.off = b.center().to_vec2() - v.back(rect.size() / 2.0);
+            }
+            // A PDF opens with its first page as wide as the window.
+            (Some(b), false) if first.is_some() => {
+                let f = first.unwrap_or(b).rotate_bb(v.turned());
+                v.zoom = ((rect.width() - 48.0) / f.width()).clamp(0.1, 1.25);
+                v.off = v.turned().inverse() * vec2(f.center().x - rect.width() / 2.0 / v.zoom, f.min.y - 24.0);
             }
             (Some(b), false) => {
                 v.zoom = 1.0;
-                v.off = b.min.to_vec2() - vec2(40.0, 40.0);
+                v.off = v.turned().inverse() * (b.rotate_bb(v.turned()).min.to_vec2() - vec2(40.0, 40.0));
             }
             (None, _) => {
                 v.zoom = 1.0;
-                v.off = vec2(-40.0, -40.0);
+                v.off = v.back(vec2(-40.0, -40.0));
             }
         }
         v.fit = false;
         v.show_all = false;
     }
 
-    // Moving around: wheel (Shift for sideways), Ctrl+wheel, pinch and two-finger drags, middle-button drags.
+    // Moving around: wheel (Shift for sideways), Ctrl+wheel and touchpad pinch, middle-button drags.
     let hovered = resp.hovered() || resp.dragged();
     if hovered && !modal {
         let (scroll, zoom, ptr, mt, middle) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.multi_touch(), i.pointer.middle_down().then(|| i.pointer.delta())));
-        let zoom_at = |f: f32, at: Pos2, view: &mut crate::app::View| {
-            let d = view.off + (at - rect.min) / view.zoom;
-            view.zoom = (view.zoom * f).clamp(0.1, 6.0);
-            view.off = d - (at - rect.min) / view.zoom;
-        };
-        if let Some(mt) = mt.filter(|m| m.num_touches >= 2) {
-            if matches!(app.gesture, Gesture::Draw { source: Source::Touch, .. } | Gesture::Pan { .. } | Gesture::Lasso { source: Source::Touch, .. }) {
-                app.gesture = Gesture::None;
-            }
-            zoom_at(mt.zoom_delta, mt.center_pos, &mut app.view);
-            app.view.off -= mt.translation_delta / app.view.zoom;
-        } else {
+        // A touchscreen's own pinches are handled below.
+        if mt.is_none() {
             if zoom != 1.0 {
-                zoom_at(zoom, ptr.unwrap_or(rect.center()), &mut app.view);
+                app.view.zoom_at(zoom, ptr.unwrap_or(rect.center()), rect.min);
             }
-            app.view.off -= scroll / app.view.zoom;
+            app.view.pan(scroll);
         }
         if let Some(d) = middle {
-            app.view.off -= d / app.view.zoom;
+            app.view.pan(d);
         }
     }
 
+    // Fingers: one moves the sheet (unless fingers draw), two or more also zoom and turn it.
+    app.canvas_rect = rect;
+    for m in std::mem::take(&mut app.finger_moves) {
+        if modal || (m.fingers < 2 && app.prefs.finger_draws) {
+            continue;
+        }
+        if m.fingers >= 2 && matches!(app.gesture, Gesture::Draw { source: Source::Touch, .. } | Gesture::Lasso { source: Source::Touch, .. }) {
+            app.gesture = Gesture::None;
+        }
+        app.view.finger(m, rect.min);
+        app.keep_turn();
+    }
+
     let z = app.view.zoom;
-    let map = Map { rect, off: app.view.off, z };
+    let map = Map { rect, off: app.view.off, z, rot: app.view.turned() };
     app.page = SHEET;
 
     // Input.
@@ -287,23 +341,24 @@ pub fn show(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
     let feather = 1.0 / ctx.pixels_per_point();
     let page = &app.note().pages[SHEET];
     paint_paper(&painter, page.paper, sheet, &map);
+    paint_pdf(&painter, page, &map, &mut app.pdf.borrow_mut());
     let mapf = |x: f32, y: f32| map.screen(x, y);
     let vis = map.visible();
     for marker in [true, false] {
         for s in page.strokes.iter().filter(|s| s.marker == marker) {
             if s.bbox().intersects(vis) {
-                paint_stroke(&painter, s, sheet, z, app.prefs.pressure, mapf, feather);
+                paint_stroke(&painter, s, sheet.of_stroke(page, s), z, app.prefs.pressure, mapf, feather);
             }
         }
         if let Gesture::Draw { stroke, .. } = &app.gesture {
             if stroke.marker == marker {
-                paint_stroke(&painter, stroke, sheet, z, app.prefs.pressure, mapf, feather);
+                paint_stroke(&painter, stroke, sheet.of_stroke(page, stroke), z, app.prefs.pressure, mapf, feather);
             }
         }
     }
     for (k, t) in page.texts.iter().enumerate() {
         if app.editing != Some((SHEET, k)) && t.rect().intersects(vis) {
-            paint_text(&painter, t, sheet, z, map.screen(t.pos[0], t.pos[1]));
+            paint_text(&painter, t, sheet.at(page, t.pos[0], t.pos[1]), &map);
         }
     }
     if let Gesture::Lasso { pts, .. } = &app.gesture {
@@ -323,6 +378,7 @@ pub fn show(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
         }
     }
 
+    straighten(app, &ctx, rect, pal, out);
     selection_ui(app, &ctx, &map, &painter, pal, out);
     text_editor(app, &ctx, &map, sheet);
     brush_outline(app, &ctx, &painter, rect, z, hovered);
@@ -340,7 +396,6 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
                 return;
             }
             if s.source == Source::Touch && !app.prefs.finger_draws {
-                app.gesture = Gesture::Pan { last: s.pos };
                 return;
             }
             let tool = effective_tool(app, s.eraser);
@@ -367,8 +422,10 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
                 }
                 Tool::Eraser => {
                     app.snapshot_page(page);
-                    app.gesture = Gesture::Erase { page, source: s.source };
-                    erase(app, page, l);
+                    // The pen's own eraser always rubs out just what it touches.
+                    let whole = app.prefs.erase_whole && !s.eraser;
+                    app.gesture = Gesture::Erase { page, source: s.source, whole };
+                    erase(app, page, l, whole);
                 }
                 Tool::Lasso => {
                     app.selection = None;
@@ -391,10 +448,6 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
             }
         }
         Phase::Move => match &mut app.gesture {
-            Gesture::Pan { last } if s.source == Source::Touch => {
-                app.view.off -= (s.pos - *last) / z;
-                *last = s.pos;
-            }
             Gesture::Draw { stroke, source, .. } if *source == s.source => {
                 let l = map.local(s.pos);
                 let far = stroke.pts.last().is_none_or(|q| (q[0] - l.x).hypot(q[1] - l.y) >= 0.6 / z);
@@ -402,9 +455,9 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
                     stroke.pts.push([l.x, l.y, pressure]);
                 }
             }
-            Gesture::Erase { page, source } if *source == s.source => {
-                let p = *page;
-                erase(app, p, map.local(s.pos));
+            Gesture::Erase { page, source, whole } if *source == s.source => {
+                let (p, whole) = (*page, *whole);
+                erase(app, p, map.local(s.pos), whole);
             }
             Gesture::Lasso { pts, source, .. } if *source == s.source => pts.push(map.local(s.pos)),
             Gesture::Move { page, last, source } if *source == s.source => {
@@ -425,7 +478,6 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
         Phase::Up | Phase::Leave => {
             let mine = match &app.gesture {
                 Gesture::None => false,
-                Gesture::Pan { .. } => s.source == Source::Touch,
                 Gesture::Draw { source, .. } | Gesture::Erase { source, .. } | Gesture::Lasso { source, .. } | Gesture::Move { source, .. } => *source == s.source,
             };
             if !mine || (s.phase == Phase::Leave && s.source != Source::Mouse) {
@@ -457,18 +509,32 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
                     let sel = Selection { page, strokes, texts };
                     app.selection = (!sel.is_empty()).then_some(sel);
                 }
-                Gesture::Pan { .. } | Gesture::None => {}
+                Gesture::None => {}
             }
         }
         Phase::Hover => {}
     }
 }
 
-fn erase(app: &mut App, page: usize, at: Pos2) {
-    let (r, whole) = (app.prefs.eraser_size / 2.0, app.prefs.erase_whole);
+fn erase(app: &mut App, page: usize, at: Pos2, whole: bool) {
+    let r = app.prefs.eraser_size / 2.0;
     if app.note_mut().pages[page].erase(at, r, whole) {
         app.selection = None;
     }
+}
+
+/// While the sheet is turned: how far, and the way back.
+fn straighten(app: &App, ctx: &egui::Context, rect: Rect, pal: &Palette, out: &mut Vec<Intent>) {
+    let deg = app.view.rot.to_degrees().round();
+    if deg == 0.0 {
+        return;
+    }
+    egui::Area::new(Id::unique("straighten")).fixed_pos(pos2(rect.left() + 12.0, rect.top() + 10.0)).order(egui::Order::Middle).show(ctx, |ui| {
+        let text = RichText::new(format!("\u{f0e2}  Straighten ({deg}°)")).size(13.0).color(pal.on_accent);
+        if ui.add(egui::Button::new(text).fill(pal.mauve).corner_radius(CornerRadius::same(16)).min_size(vec2(0.0, 32.0))).clicked() {
+            out.push(Intent::Turn(None));
+        }
+    });
 }
 
 fn selection_ui(app: &mut App, ctx: &egui::Context, map: &Map, painter: &Painter, pal: &Palette, out: &mut Vec<Intent>) {
@@ -481,9 +547,10 @@ fn selection_ui(app: &mut App, ctx: &egui::Context, map: &Map, painter: &Painter
     if !b.is_positive() {
         return;
     }
-    let sr = Rect::from_min_max(map.screen(b.min.x, b.min.y), map.screen(b.max.x, b.max.y));
-    painter.rect_filled(sr, CornerRadius::same(4), pal.mauve.gamma_multiply(0.08));
-    dashed_rect(painter, sr, pal.mauve);
+    let c = map.corners(b);
+    let sr = Rect::from_points(&c);
+    painter.add(egui::Shape::convex_polygon(c.to_vec(), pal.mauve.gamma_multiply(0.08), epaint::PathStroke::NONE));
+    dashed_outline(painter, c, pal.mauve);
     if matches!(app.gesture, Gesture::Move { .. }) {
         return;
     }
@@ -526,6 +593,7 @@ fn text_editor(app: &mut App, ctx: &egui::Context, map: &Map, sheet: Sheet) {
     });
     let started = now - since < 1.0;
     let z = map.z;
+    let sheet = sheet.at(&app.note().pages[p], t.pos[0], t.pos[1]);
     let at = map.screen(t.pos[0], t.pos[1]);
     let mut text = t.text.clone();
     let mut done = false;

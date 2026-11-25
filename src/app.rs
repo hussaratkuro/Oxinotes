@@ -6,8 +6,10 @@
 use crate::doc::{self, Library, Note, Page, Paper, Stroke, TextBox, Tone};
 use crate::pen::{self, Pen, Phase};
 use crate::theme::{Palette, Watcher};
+use eframe::egui::emath::{normalized_angle, Rot2};
 use eframe::egui::{self, Pos2, Vec2};
 use serde::{Deserialize, Serialize};
+use std::f32::consts::FRAC_PI_2;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -64,6 +66,8 @@ pub struct Prefs {
     /// The floating pen palette at the bottom of the page.
     pub tools_shown: bool,
     pub last_note: Option<String>,
+    /// How far turned notes are turned, by id, in radians.
+    pub turns: std::collections::HashMap<String, f32>,
 }
 
 impl Default for Prefs {
@@ -87,6 +91,7 @@ impl Default for Prefs {
             sidebar: true,
             tools_shown: true,
             last_note: None,
+            turns: Default::default(),
         }
     }
 }
@@ -134,20 +139,126 @@ impl Selection {
 pub enum Gesture {
     None,
     Draw { page: usize, stroke: Stroke, source: Source },
-    Erase { page: usize, source: Source },
+    Erase { page: usize, source: Source, whole: bool },
     Lasso { page: usize, pts: Vec<Pos2>, source: Source },
     Move { page: usize, last: Pos2, source: Source },
-    Pan { last: Pos2 },
 }
 
 pub struct View {
     pub zoom: f32,
     /// The document point at the canvas's top-left corner.
     pub off: Vec2,
+    /// How far the sheet is turned clockwise, in radians; `twist` is that before it catches on the straight angles.
+    pub rot: f32,
+    twist: f32,
     /// Go to where the writing starts (when a note opens).
     pub fit: bool,
     /// Zoom out to show all of the writing.
     pub show_all: bool,
+}
+
+impl View {
+    /// Zooms keeping `at` in place; `origin` is the canvas's corner on screen.
+    pub fn zoom_at(&mut self, f: f32, at: Pos2, origin: Pos2) {
+        let d = self.off + self.back(at - origin);
+        self.zoom = (self.zoom * f).clamp(0.1, 6.0);
+        self.off = d - self.back(at - origin);
+    }
+
+    /// Turns to an angle keeping `at` in place.
+    pub fn turn_to(&mut self, angle: f32, at: Pos2, origin: Pos2) {
+        let d = self.off + self.back(at - origin);
+        self.rot = normalized_angle(angle);
+        self.twist = self.rot;
+        self.off = d - self.back(at - origin);
+    }
+
+    pub fn turned(&self) -> Rot2 {
+        Rot2::from_angle(self.rot)
+    }
+
+    /// A distance on screen as one on the sheet.
+    pub fn back(&self, d: Vec2) -> Vec2 {
+        self.turned().inverse() * d / self.zoom
+    }
+
+    pub fn pan(&mut self, by: Vec2) {
+        self.off -= self.back(by);
+    }
+
+    pub fn finger(&mut self, m: FingerMove, origin: Pos2) {
+        self.pan(m.by);
+        self.zoom_at(m.zoom, m.at, origin);
+        if m.turn != 0.0 {
+            // Straight and sideways catch a little.
+            let twist = normalized_angle(self.twist + m.turn);
+            let straight = (twist / FRAC_PI_2).round() * FRAC_PI_2;
+            self.turn_to(if (twist - straight).abs() < SNAP { straight } else { twist }, m.at, origin);
+            self.twist = twist;
+        }
+    }
+}
+
+/// This far from straight the sheet is straight, and two fingers must twist this
+/// far before they turn it, so that zooming doesn't.
+const SNAP: f32 = 0.07;
+const TWIST: f32 = 0.2;
+
+/// Fingers moved the sheet by `by`, and zoomed and turned it around `at`.
+#[derive(Clone, Copy, Debug)]
+pub struct FingerMove {
+    pub fingers: usize,
+    pub at: Pos2,
+    pub by: Vec2,
+    pub zoom: f32,
+    pub turn: f32,
+}
+
+/// The fingers that came down on the canvas and are still there.
+#[derive(Default)]
+struct Fingers {
+    on: Vec<(egui::TouchId, Pos2)>,
+    /// How far they have twisted, and whether that turns the sheet yet.
+    twist: f32,
+    turning: bool,
+}
+
+impl Fingers {
+    fn lift(&mut self, id: egui::TouchId) {
+        self.on.retain(|f| f.0 != id);
+        if self.on.len() < 2 {
+            (self.twist, self.turning) = (0.0, false);
+        }
+    }
+
+    fn land(&mut self, id: egui::TouchId, at: Pos2) {
+        self.lift(id);
+        self.on.push((id, at));
+    }
+
+    /// Their middle, and how far out from it they are.
+    fn spread(&self) -> (Pos2, f32) {
+        let n = self.on.len().max(1) as f32;
+        let mid = (self.on.iter().fold(Vec2::ZERO, |a, f| a + f.1.to_vec2()) / n).to_pos2();
+        (mid, self.on.iter().map(|f| f.1.distance(mid)).sum::<f32>() / n)
+    }
+
+    fn slide(&mut self, id: egui::TouchId, to: Pos2) -> Option<FingerMove> {
+        let before = self.spread();
+        let old = self.on.clone();
+        self.on.iter_mut().find(|f| f.0 == id)?.1 = to;
+        let after = self.spread();
+        let zoom = if before.1 > 1.0 && after.1 > 1.0 { after.1 / before.1 } else { 1.0 };
+        let (sin, cos) = old.iter().zip(&self.on).fold((0.0, 0.0), |(s, c), (o, n)| {
+            let (a, b) = (o.1 - before.0, n.1 - after.0);
+            (s + a.x * b.y - a.y * b.x, c + a.dot(b))
+        });
+        let twist = sin.atan2(cos);
+        let turn = if self.turning { twist } else { 0.0 };
+        self.twist += twist;
+        self.turning |= self.twist.abs() > TWIST;
+        Some(FingerMove { fingers: self.on.len(), at: after.0, by: after.0 - before.0, zoom, turn })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +276,10 @@ pub enum Intent {
     Favorite(String),
     Export(String),
     OpenExports,
+    /// Pick a PDF to write on.
+    OpenPdf,
+    /// Try again with this password.
+    PdfPassword(PathBuf, String),
     Undo,
     Redo,
     SetTool(Tool),
@@ -178,6 +293,8 @@ pub enum Intent {
     ShowFolder(Option<Folder>),
     /// Zoom by a factor, or (None) show all of the writing.
     PageZoom(Option<f32>),
+    /// Turn the sheet by an angle, or (None) straight again.
+    Turn(Option<f32>),
     ToggleSidebar,
     ToggleFinger,
     TogglePressure,
@@ -234,6 +351,10 @@ pub struct App {
     pub rename: Option<(RenameWhat, String)>,
     /// Asking whether to save before quitting.
     pub quit_ask: bool,
+    /// A protected PDF waiting for its password: what's typed, and whether the last one was wrong.
+    pub pdf_ask: Option<(PathBuf, String, bool)>,
+    pdf_job: Option<Receiver<crate::pdf::Msg>>,
+    pub pdf: std::cell::RefCell<crate::pdf::Textures>,
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_sel: usize,
@@ -247,7 +368,11 @@ pub struct App {
     mouse_down: bool,
     touch_down: bool,
     rejected: Vec<egui::TouchId>,
-    touches: Vec<egui::TouchId>,
+    touches: Vec<(egui::TouchDeviceId, egui::TouchId)>,
+    fingers: Fingers,
+    pub finger_moves: Vec<FingerMove>,
+    /// Where fingers may move the sheet.
+    pub canvas_rect: egui::Rect,
     pub pen_seen: bool,
     shot: Option<(PathBuf, u32)>,
     shot_rx: Option<Receiver<Result<(), String>>>,
@@ -257,12 +382,13 @@ pub struct App {
 const UNDO_DEPTH: usize = 80;
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, open_pdf: Option<PathBuf>) -> Self {
         crate::views::install_fonts(&cc.egui_ctx);
         let watcher = Watcher::new();
         watcher.palette.apply(&cc.egui_ctx);
         let (lib, errors) = if shot.is_some() { (doc::demo(), vec![]) } else { Library::load(crate::data_dir()) };
         let prefs: Prefs = if shot.is_some() { Prefs::default() } else { std::fs::read(crate::config_file("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() };
+        let pdf_dir = lib.pdf_dir();
         let cur = prefs.last_note.clone().filter(|id| lib.index(id).is_some()).unwrap_or_else(|| lib.notes[0].id.clone());
         let mut app = Self {
             pal: watcher.palette,
@@ -272,7 +398,7 @@ impl App {
             lib,
             cur,
             prefs,
-            view: View { zoom: 1.0, off: Vec2::ZERO, fit: true, show_all: false },
+            view: View { zoom: 1.0, off: Vec2::ZERO, rot: 0.0, twist: 0.0, fit: true, show_all: false },
             page: 0,
             gesture: Gesture::None,
             selection: None,
@@ -287,6 +413,9 @@ impl App {
             confirm: None,
             rename: None,
             quit_ask: false,
+            pdf_ask: None,
+            pdf_job: None,
+            pdf: crate::pdf::Textures::new(pdf_dir).into(),
             palette_open: false,
             palette_query: String::new(),
             palette_sel: 0,
@@ -300,12 +429,19 @@ impl App {
             touch_down: false,
             rejected: vec![],
             touches: vec![],
+            fingers: Fingers::default(),
+            finger_moves: vec![],
+            canvas_rect: egui::Rect::NOTHING,
             pen_seen: false,
             shot: shot.map(|p| (p, 0)),
             shot_rx: None,
             quitting: false,
         };
+        app.show_turn();
         app.folder = Some(Folder::Notebook(app.notebook()));
+        if open_pdf.is_some() {
+            app.start_pdf(open_pdf, String::new());
+        }
         if let Some(e) = errors.first() {
             app.toast(e.clone(), false);
         }
@@ -408,6 +544,7 @@ impl App {
         self.selection = None;
         self.gesture = Gesture::None;
         self.view.fit = true;
+        self.show_turn();
         self.page = 0;
         self.save_prefs();
     }
@@ -424,6 +561,64 @@ impl App {
 
     pub fn notebook(&self) -> String {
         self.note().notebook.clone()
+    }
+
+    fn start_pdf(&mut self, path: Option<PathBuf>, password: String) {
+        if self.pdf_job.is_some() {
+            self.toast("A PDF is already being opened", false);
+            return;
+        }
+        self.pdf_job = Some(crate::pdf::open(self.ctx.clone(), self.lib.pdf_dir(), path, password));
+    }
+
+    /// Follows a PDF that is being opened.
+    fn poll_pdf(&mut self) {
+        use crate::pdf::Msg;
+        let Some(rx) = &self.pdf_job else { return };
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        for m in msgs {
+            if !matches!(m, Msg::Progress(..)) {
+                self.pdf_job = None;
+            }
+            match m {
+                Msg::Cancelled => {}
+                Msg::Progress(k, n) => self.toast(format!("Opening the PDF: page {k} of {n}"), true),
+                Msg::Password(path, wrong) => {
+                    self.toast = None;
+                    self.pdf_ask = Some((path, String::new(), wrong));
+                }
+                Msg::Failed(e) => self.toast(format!("Couldn't open the PDF: {e}"), false),
+                Msg::Done { id, title, pages } => {
+                    let nb = self.notebook();
+                    let title = self.unique_title(&title, &nb);
+                    let mut n = Note::new(&title, &nb, Paper::Blank, self.prefs.tone);
+                    n.id = id.clone();
+                    n.pages[0].pdf = pages;
+                    match self.lib.add_saved(n) {
+                        Ok(()) => {
+                            self.open(id);
+                            self.toast(format!("{title} is in {nb}; write on it, then export it as a PDF again"), true);
+                        }
+                        Err(e) => self.toast(format!("Couldn't save the PDF: {e}"), false),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Turn the sheet as the open note was left.
+    fn show_turn(&mut self) {
+        self.view.rot = self.prefs.turns.get(&self.cur).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
+        self.view.twist = self.view.rot;
+    }
+
+    /// Remember how the open note is turned; written with the settings.
+    pub fn keep_turn(&mut self) {
+        if self.view.rot == 0.0 {
+            self.prefs.turns.remove(&self.cur);
+        } else if self.prefs.turns.get(&self.cur) != Some(&self.view.rot) {
+            self.prefs.turns.insert(self.cur.clone(), self.view.rot);
+        }
     }
 
     fn unique_title(&self, base: &str, notebook: &str) -> String {
@@ -496,6 +691,7 @@ impl App {
                 self.confirm = Some(Confirm { title: format!("Delete {}?", n.title), body: "Everything written in it will be gone for good.".into(), ok: "Delete".into(), then: Intent::DeleteNoteNow(id) });
             }
             Intent::DeleteNoteNow(id) => {
+                self.prefs.turns.remove(&id);
                 if id == self.cur {
                     self.editing = None;
                     self.selection = None;
@@ -549,8 +745,10 @@ impl App {
                 let note = &self.lib.notes[i];
                 let dir = export_dir();
                 let safe: String = note.title.chars().map(|c| if c == '/' || c == '\0' { '-' } else { c }).collect();
-                let path = dir.join(format!("{}.pdf", safe.trim()));
-                let r = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, doc::pdf(note)));
+                // Never over the PDF it was made from.
+                let mark = if note.pages.iter().any(|p| !p.pdf.is_empty()) { " (notes)" } else { "" };
+                let path = dir.join(format!("{}{mark}.pdf", safe.trim()));
+                let r = doc::pdf(note, &self.lib.pdf_dir(), quarter_turns(self.prefs.turns.get(&id).copied().unwrap_or(0.0))).and_then(|b| std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, b)).map_err(|e| e.to_string()));
                 match r {
                     Ok(()) => self.toast(format!("Exported to {}", crate::views::home_short(&path.display().to_string())), true),
                     Err(e) => self.toast(format!("Couldn't export: {e}"), false),
@@ -561,6 +759,8 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 std::process::Command::new("xdg-open").arg(dir).spawn().ok();
             }
+            Intent::OpenPdf => self.start_pdf(None, String::new()),
+            Intent::PdfPassword(path, password) => self.start_pdf(Some(path), password),
             Intent::Undo => self.undo_redo(false),
             Intent::Redo => self.undo_redo(true),
             Intent::SetTool(t) => {
@@ -598,6 +798,12 @@ impl App {
                 self.save_prefs();
                 self.close();
             }
+            Intent::Turn(by) => {
+                let r = self.canvas_rect;
+                self.view.turn_to(by.map_or(0.0, |b| self.view.rot + b), r.center(), r.min);
+                self.keep_turn();
+                self.save_prefs();
+            }
             Intent::PageZoom(z) => match z {
                 None => self.view.show_all = true,
                 Some(f) => {
@@ -610,7 +816,7 @@ impl App {
             }
             Intent::ToggleFinger => {
                 self.prefs.finger_draws = !self.prefs.finger_draws;
-                self.toast(if self.prefs.finger_draws { "Fingers draw now; two fingers still scroll and zoom" } else { "Fingers scroll and zoom; draw with the pen or mouse" }, true);
+                self.toast(if self.prefs.finger_draws { "Fingers draw now; two fingers still scroll, zoom and turn" } else { "Fingers scroll, zoom and turn; draw with the pen or mouse" }, true);
                 self.save_prefs();
             }
             Intent::TogglePressure => {
@@ -736,6 +942,7 @@ impl App {
         let id = self.cur.clone();
         let mut v: Vec<(String, Intent)> = vec![
             ("New note (Ctrl+N)".into(), Intent::NewNote(None)),
+            ("Open a PDF to write on… (Ctrl+O)".into(), Intent::OpenPdf),
             ("New notebook… (Ctrl+Shift+N)".into(), Intent::NewNotebook),
             ("Pen (P)".into(), Intent::SetTool(Tool::Pen)),
             ("Highlighter (H)".into(), Intent::SetTool(Tool::Marker)),
@@ -746,6 +953,9 @@ impl App {
             ("Redo (Ctrl+Y)".into(), Intent::Redo),
             ("Save (Ctrl+S)".into(), Intent::Save),
             ("Show all of this note".into(), Intent::PageZoom(None)),
+            ("Turn the page right".into(), Intent::Turn(Some(FRAC_PI_2))),
+            ("Turn the page left".into(), Intent::Turn(Some(-FRAC_PI_2))),
+            ("Straighten the page".into(), Intent::Turn(None)),
             ("Rename this note (F2)".into(), Intent::Rename(RenameWhat::Note(id.clone()))),
             ("Export this note as PDF (Ctrl+E)".into(), Intent::Export(id.clone())),
             ("Open the export folder".into(), Intent::OpenExports),
@@ -793,7 +1003,7 @@ impl App {
     }
 
     fn pen_recent(&self) -> bool {
-        self.pen_near || self.last_pen.is_some_and(|t| t.elapsed() < Duration::from_millis(700))
+        self.pen_near || self.last_pen.is_some_and(|t| t.elapsed() < Duration::from_millis(400))
     }
 
     /// Sort this frame's input into pen, finger and mouse reports for the
@@ -807,10 +1017,10 @@ impl App {
         let (mut tail, mut tail_dropped) = (0, false);
         for ev in std::mem::take(&mut raw.events) {
             match &ev {
-                Event::Touch { id, phase, .. } => {
+                Event::Touch { device_id, id, phase, pos, .. } => {
                     match phase {
-                        TouchPhase::Start => self.touches.push(*id),
-                        TouchPhase::End | TouchPhase::Cancel => self.touches.retain(|t| t != id),
+                        TouchPhase::Start => self.touches.push((*device_id, *id)),
+                        TouchPhase::End | TouchPhase::Cancel => self.touches.retain(|t| t.1 != *id),
                         TouchPhase::Move => {}
                     }
                     let drop = match phase {
@@ -826,6 +1036,16 @@ impl App {
                             had
                         }
                     };
+                    match phase {
+                        TouchPhase::Start if !drop => {
+                            if self.canvas_rect.contains(*pos) && ctx.layer_id_at(*pos).is_none_or(|l| l.order == egui::Order::Background) {
+                                self.fingers.land(*id, *pos);
+                            }
+                        }
+                        TouchPhase::Move if !drop => self.finger_moves.extend(self.fingers.slide(*id, *pos)),
+                        TouchPhase::Start | TouchPhase::Move => {}
+                        TouchPhase::End | TouchPhase::Cancel => self.fingers.lift(*id),
+                    }
                     tail = 2;
                     tail_dropped = drop;
                     if !drop {
@@ -862,12 +1082,22 @@ impl App {
             for e in evs {
                 self.pen_seen = true;
                 // The pen wins over a palm that touched down before it came near.
-                for t in &self.touches {
-                    if !self.rejected.contains(t) {
-                        self.rejected.push(*t);
+                // egui has seen it come down, so it's told that it's gone.
+                for (device_id, id) in &self.touches {
+                    if !self.rejected.contains(id) {
+                        self.rejected.push(*id);
+                        out.push(Event::Touch { device_id: *device_id, id: *id, phase: TouchPhase::Cancel, pos: Pos2::ZERO, force: None });
                     }
                 }
-                if matches!(self.gesture, Gesture::Pan { .. } | Gesture::Draw { source: Source::Touch, .. } | Gesture::Erase { source: Source::Touch, .. } | Gesture::Lasso { source: Source::Touch, .. } | Gesture::Move { source: Source::Touch, .. }) {
+                self.fingers = Fingers::default();
+                self.finger_moves.clear();
+                if std::mem::take(&mut self.touch_down) {
+                    // Let go away from everything, so it doesn't press a button.
+                    let pos = egui::pos2(-1e4, -1e4);
+                    out.push(Event::PointerMoved(pos));
+                    out.push(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: mods });
+                }
+                if matches!(self.gesture, Gesture::Draw { source: Source::Touch, .. } | Gesture::Erase { source: Source::Touch, .. } | Gesture::Lasso { source: Source::Touch, .. } | Gesture::Move { source: Source::Touch, .. }) {
                     self.gesture = Gesture::None;
                 }
                 self.pen_near = e.phase != Phase::Leave;
@@ -908,6 +1138,12 @@ impl App {
     }
 }
 
+/// An export is turned like the note when that's straight or sideways.
+fn quarter_turns(angle: f32) -> u32 {
+    let q = (angle / FRAC_PI_2).round();
+    if (angle - q * FRAC_PI_2).abs() < 0.01 { q.rem_euclid(4.0) as u32 } else { 0 }
+}
+
 fn export_dir() -> PathBuf {
     crate::home().join("Documents").join("Oxinotes")
 }
@@ -934,6 +1170,8 @@ impl eframe::App for App {
                 self.apply(Intent::Quit);
             }
         }
+        self.poll_pdf();
+        self.pdf.borrow_mut().tidy(ctx);
         ctx.request_repaint_after(Duration::from_secs(2));
         self.screenshot(ctx);
     }
@@ -941,8 +1179,78 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let intents = crate::views::draw(self, ui);
         self.samples.clear();
+        self.finger_moves.clear();
         for it in intents {
             self.apply(it);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2, TouchId};
+
+    #[test]
+    fn fingers_move_and_zoom() {
+        let origin = pos2(50.0, 20.0);
+        let on_sheet = |v: &View, p: Pos2| v.off + v.back(p - origin);
+        let mut v = View { zoom: 2.0, off: vec2(7.0, 9.0), rot: 0.0, twist: 0.0, fit: false, show_all: false };
+        let mut f = Fingers::default();
+        f.land(TouchId(1), pos2(100.0, 100.0));
+        // One finger: the point under it stays under it.
+        let under = on_sheet(&v, pos2(100.0, 100.0));
+        v.finger(f.slide(TouchId(1), pos2(130.0, 80.0)).unwrap(), origin);
+        assert!((on_sheet(&v, pos2(130.0, 80.0)) - under).length() < 0.01);
+        assert_eq!(v.zoom, 2.0);
+        // A second one lands without a jump, then they move apart: both points stay under their fingers.
+        f.land(TouchId(2), pos2(230.0, 80.0));
+        let (a, b) = (on_sheet(&v, pos2(130.0, 80.0)), on_sheet(&v, pos2(230.0, 80.0)));
+        v.finger(f.slide(TouchId(1), pos2(80.0, 80.0)).unwrap(), origin);
+        v.finger(f.slide(TouchId(2), pos2(280.0, 80.0)).unwrap(), origin);
+        assert!((v.zoom - 4.0).abs() < 0.01);
+        assert!((on_sheet(&v, pos2(80.0, 80.0)) - a).length() < 0.1 && (on_sheet(&v, pos2(280.0, 80.0)) - b).length() < 0.1);
+        // Lifting one leaves the other moving the sheet; unknown fingers do nothing.
+        f.lift(TouchId(1));
+        let m = f.slide(TouchId(2), pos2(290.0, 85.0)).unwrap();
+        assert_eq!((m.fingers, m.by, m.zoom), (1, vec2(10.0, 5.0), 1.0));
+        assert!(f.slide(TouchId(9), pos2(0.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn fingers_turn() {
+        let origin = pos2(50.0, 20.0);
+        let mut v = View { zoom: 1.5, off: vec2(7.0, 9.0), rot: 0.0, twist: 0.0, fit: false, show_all: false };
+        let mid = pos2(300.0, 300.0);
+        let on_sheet = |v: &View| v.off + v.back(mid - origin);
+        let still = on_sheet(&v);
+        // Twists two fingers clockwise around `mid`, in small steps, to so many degrees.
+        let twist = |v: &mut View, deg: i32| {
+            let mut f = Fingers::default();
+            let at = |d: f32| Vec2::angled(d.to_radians()) * 100.0;
+            f.land(TouchId(1), mid + at(0.0));
+            f.land(TouchId(2), mid - at(0.0));
+            for d in 1..=deg.abs() {
+                let d = (d * deg.signum()) as f32;
+                v.finger(f.slide(TouchId(1), mid + at(d)).unwrap(), origin);
+                v.finger(f.slide(TouchId(2), mid - at(d)).unwrap(), origin);
+            }
+        };
+        twist(&mut v, 8);
+        assert_eq!(v.rot, 0.0, "a little twist while zooming doesn't turn it");
+        twist(&mut v, 50);
+        assert!((v.rot.to_degrees() - 38.0).abs() < 2.0, "{}", v.rot.to_degrees());
+        assert!((on_sheet(&v) - still).length() < 1.0, "it turns around the fingers");
+        twist(&mut v, 62);
+        assert!((v.rot - FRAC_PI_2).abs() < 1e-4, "it catches when sideways");
+        assert_eq!((quarter_turns(v.rot), quarter_turns(-FRAC_PI_2), quarter_turns(0.5)), (1, 3, 0));
+        // A clockwise quarter turn: the sheet's right points down the screen.
+        assert!((v.turned() * vec2(1.0, 0.0) - vec2(0.0, 1.0)).length() < 1e-4);
+        // Moving follows the finger however it is turned.
+        let was = on_sheet(&v);
+        v.pan(vec2(30.0, 0.0));
+        assert!((v.off + v.back(mid + vec2(30.0, 0.0) - origin) - was).length() < 0.01);
+        v.turn_to(0.0, mid, origin);
+        assert_eq!(v.rot, 0.0);
     }
 }

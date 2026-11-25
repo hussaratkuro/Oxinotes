@@ -131,6 +131,22 @@ impl TextBox {
     }
 }
 
+/// A page of an opened PDF, as a picture lying on the sheet.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct PdfPage {
+    /// Its picture, in the library's `pdf` folder.
+    pub file: String,
+    /// Left, top, width, height.
+    pub rect: [f32; 4],
+}
+
+impl PdfPage {
+    pub fn rect(&self) -> Rect {
+        let [x, y, w, h] = self.rect;
+        Rect::from_min_size(pos2(x, y), eframe::egui::vec2(w, h))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Default)]
 pub struct Page {
     pub paper: Paper,
@@ -138,6 +154,8 @@ pub struct Page {
     pub strokes: Vec<Stroke>,
     #[serde(default)]
     pub texts: Vec<TextBox>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pdf: Vec<PdfPage>,
 }
 
 impl Page {
@@ -145,9 +163,14 @@ impl Page {
         Self { paper, ..Default::default() }
     }
 
-    /// Where something is written, if anything is.
+    /// Is this on a PDF's (white) page? Automatic ink is black there.
+    pub fn on_pdf(&self, x: f32, y: f32) -> bool {
+        self.pdf.iter().any(|p| p.rect().contains(pos2(x, y)))
+    }
+
+    /// Where something is, written or a PDF's page, if anything is.
     pub fn bounds(&self) -> Option<Rect> {
-        let r = self.strokes.iter().map(Stroke::bbox).chain(self.texts.iter().map(TextBox::rect)).fold(Rect::NOTHING, |a, b| a.union(b));
+        let r = self.strokes.iter().map(Stroke::bbox).chain(self.texts.iter().map(TextBox::rect)).chain(self.pdf.iter().map(PdfPage::rect)).fold(Rect::NOTHING, |a, b| a.union(b));
         r.is_positive().then_some(r)
     }
 
@@ -397,6 +420,22 @@ impl Library {
         write_atomic(&self.dir.join("library.json"), &b)
     }
 
+    /// Where the pictures of opened PDFs are.
+    pub fn pdf_dir(&self) -> PathBuf {
+        self.dir.join("pdf")
+    }
+
+    /// Adds a note made from a PDF and writes it at once, as its pictures are already there.
+    pub fn add_saved(&mut self, mut note: Note) -> Result<(), String> {
+        if self.persist {
+            let b = serde_json::to_vec(&note).map_err(|e| e.to_string())?;
+            write_atomic(&self.note_path(&note.id), &b)?;
+        }
+        note.dirty = false;
+        self.notes.insert(0, note);
+        Ok(())
+    }
+
     /// Writes every note with changes. Returns how many were written.
     pub fn save_dirty(&mut self) -> Result<usize, String> {
         let mut n = 0;
@@ -422,8 +461,14 @@ impl Library {
     }
 
     pub fn delete_note(&mut self, id: &str) -> Result<(), String> {
+        let pictures = self.notes.iter().any(|n| n.id == id && n.pages.iter().any(|p| !p.pdf.is_empty()));
         self.notes.retain(|n| n.id != id);
         if self.persist {
+            // Only a plain id names a folder of ours.
+            let d = self.pdf_dir().join(id);
+            if pictures && id.chars().all(|c| c.is_ascii_alphanumeric()) && d.exists() {
+                std::fs::remove_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
             let p = self.note_path(id);
             if p.exists() {
                 std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -469,7 +514,35 @@ fn pdf_text(s: &str) -> Vec<u8> {
 
 const K: f32 = 0.75;
 
+/// What each PDF page of the export shows: the whole note, or for an opened
+/// PDF each of its pages with the writing nearest to it, however far out.
+fn export_pages(page: &Page) -> Vec<(Page, Rect)> {
+    if page.pdf.is_empty() {
+        return vec![(page.clone(), page.area())];
+    }
+    let mut out: Vec<(Page, Rect)> = page.pdf.iter().map(|p| (Page { paper: page.paper, pdf: vec![p.clone()], ..Default::default() }, p.rect())).collect();
+    let nearest = |r: Rect| {
+        let gap = |p: &PdfPage| p.rect().distance_to_pos(r.center());
+        (0..page.pdf.len()).min_by(|&a, &b| gap(&page.pdf[a]).total_cmp(&gap(&page.pdf[b]))).unwrap_or(0)
+    };
+    for s in &page.strokes {
+        let o = &mut out[nearest(s.bbox())];
+        o.1 = o.1.union(s.bbox());
+        o.0.strokes.push(s.clone());
+    }
+    for t in &page.texts {
+        let o = &mut out[nearest(t.rect())];
+        o.1 = o.1.union(t.rect());
+        o.0.texts.push(t.clone());
+    }
+    out
+}
+
 fn page_content(page: &Page, tone: Tone, area: Rect) -> Vec<u8> {
+    // An opened PDF's pages, and the margins written in beside them, are white.
+    let white = !page.pdf.is_empty();
+    let ink = |c: [u8; 4]| if c == AUTO && white { Color32::BLACK } else { tone.ink(c) };
+    let (bg, rule) = if white { (Color32::WHITE, Color32::from_gray(0xdd)) } else { (tone.bg(), tone.rule()) };
     let (w, h) = (area.width() * K, area.height() * K);
     let x = |v: f32| num((v - area.min.x) * K);
     let y = |v: f32| num(h - (v - area.min.y) * K);
@@ -478,8 +551,8 @@ fn page_content(page: &Page, tone: Tone, area: Rect) -> Vec<u8> {
         c.extend_from_slice(s.as_bytes());
         c.push(b'\n');
     };
-    put(format!("{} rg 0 0 {} {} re f", rgb(tone.bg()), num(w), num(h)));
-    put(format!("{} RG {} rg 0.5 w", rgb(tone.rule()), rgb(tone.rule())));
+    put(format!("{} rg 0 0 {} {} re f", rgb(bg), num(w), num(h)));
+    put(format!("{} RG {} rg 0.5 w", rgb(rule), rgb(rule)));
     if let Some(r) = rules(page.paper) {
         if r.dots {
             for ry in grid(area.min.y, area.max.y, r.step) {
@@ -496,11 +569,15 @@ fn page_content(page: &Page, tone: Tone, area: Rect) -> Vec<u8> {
             }
         }
     }
+    for p in &page.pdf {
+        let r = p.rect();
+        put(format!("q {} 0 0 {} {} {} cm /Im Do Q", num(r.width() * K), num(r.height() * K), x(r.min.x), y(r.max.y)));
+    }
     put("1 J 1 j".into());
     // Highlighter under the ink, see-through, one path each so it doesn't darken where it overlaps itself.
     put("/GSm gs".into());
     for s in page.strokes.iter().filter(|s| s.marker) {
-        put(format!("{} RG {} w", rgb(tone.ink(s.color)), num(s.width * K)));
+        put(format!("{} RG {} w", rgb(ink(s.color)), num(s.width * K)));
         let mut path = String::new();
         for (i, p) in s.pts.iter().enumerate() {
             path += &format!("{} {} {} ", x(p[0]), y(p[1]), if i == 0 { "m" } else { "l" });
@@ -512,7 +589,7 @@ fn page_content(page: &Page, tone: Tone, area: Rect) -> Vec<u8> {
     }
     put("/GSn gs".into());
     for s in page.strokes.iter().filter(|s| !s.marker) {
-        put(format!("{} RG", rgb(tone.ink(s.color))));
+        put(format!("{} RG", rgb(ink(s.color))));
         if s.pts.len() == 1 {
             let p = s.pts[0];
             put(format!("{} w {} {} m {} {} l S", num(s.half(p[2]) * 2.0 * K), x(p[0]), y(p[1]), num((p[0] - area.min.x) * K + 0.01), y(p[1])));
@@ -535,7 +612,7 @@ fn page_content(page: &Page, tone: Tone, area: Rect) -> Vec<u8> {
         put(path + "S");
     }
     for t in &page.texts {
-        c.extend_from_slice(format!("BT /F1 {} Tf {} rg\n", num(t.size * K), rgb(tone.ink(t.color))).as_bytes());
+        c.extend_from_slice(format!("BT /F1 {} Tf {} rg\n", num(t.size * K), rgb(ink(t.color))).as_bytes());
         for (i, line) in t.text.split('\n').enumerate() {
             let base = t.pos[1] + t.size * (0.95 + 1.3 * i as f32);
             c.extend_from_slice(format!("1 0 0 1 {} {} Tm ", x(t.pos[0]), y(base)).as_bytes());
@@ -547,24 +624,44 @@ fn page_content(page: &Page, tone: Tone, area: Rect) -> Vec<u8> {
     c
 }
 
-/// A vector PDF of the note: one page as large as what is written on it.
-pub fn pdf(note: &Note) -> Vec<u8> {
+/// A vector PDF of the note: one page as large as what is written on it, or an
+/// opened PDF's pages (pictures from `pictures`) with the writing on them, turned
+/// clockwise by quarters.
+pub fn pdf(note: &Note, pictures: &Path, quarter_turns: u32) -> Result<Vec<u8>, String> {
     let mut objs: Vec<Vec<u8>> = vec![];
-    let n = note.pages.len();
-    // 1 catalog, 2 page tree, 3 font, 4 resources, then a page and its content per page.
+    let pages: Vec<(Page, Rect)> = note.pages.iter().flat_map(export_pages).collect();
+    let n = pages.len();
+    // 1 catalog, 2 page tree, 3 font, 4 resources, then a page, its content and its picture (or nothing) per page.
     objs.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
-    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 5 + 2 * i)).collect();
+    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 5 + 3 * i)).collect();
     objs.push(format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).into_bytes());
     objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
     objs.push(b"<< /Font << /F1 3 0 R >> /ExtGState << /GSm << /CA 0.4 /ca 0.4 >> /GSn << /CA 1 /ca 1 >> >> >>".to_vec());
-    for (i, page) in note.pages.iter().enumerate() {
-        let area = page.area();
-        objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources 4 0 R /Contents {} 0 R >>", num(area.width() * K), num(area.height() * K), 6 + 2 * i).into_bytes());
+    for (i, (page, area)) in pages.iter().enumerate() {
+        let area = *area;
+        let picture = match page.pdf.first() {
+            Some(p) => {
+                let bytes = std::fs::read(pictures.join(&p.file)).map_err(|e| format!("a page of the PDF is missing: {e}"))?;
+                Some(crate::pdf::png_parts(&bytes).ok_or("a page of the PDF couldn't be read")?)
+            }
+            None => None,
+        };
+        let res = if picture.is_some() { format!("<< /Font << /F1 3 0 R >> /ExtGState << /GSm << /CA 0.4 /ca 0.4 >> /GSn << /CA 1 /ca 1 >> >> /XObject << /Im {} 0 R >> >>", 7 + 3 * i) } else { "4 0 R".into() };
+        objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Rotate {} /Resources {res} /Contents {} 0 R >>", num(area.width() * K), num(area.height() * K), quarter_turns * 90, 6 + 3 * i).into_bytes());
         let content = page_content(page, note.tone, area);
         let mut o = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
         o.extend_from_slice(&content);
         o.extend_from_slice(b"\nendstream");
         objs.push(o);
+        objs.push(match picture {
+            Some((w, h, data)) => {
+                let mut o = format!("<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns {w} >> /Length {} >>\nstream\n", data.len()).into_bytes();
+                o.extend_from_slice(&data);
+                o.extend_from_slice(b"\nendstream");
+                o
+            }
+            None => b"null".to_vec(),
+        });
     }
     let mut out = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
     let mut offsets = vec![];
@@ -583,7 +680,7 @@ pub fn pdf(note: &Note) -> Vec<u8> {
     out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R /Info << /Producer (Oxinotes) /Title ", objs.len() + 1).as_bytes());
     out.extend_from_slice(&title);
     out.extend_from_slice(format!(" >> >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
-    out
+    Ok(out)
 }
 
 // ---------- Demo library for --screenshot ----------
@@ -729,7 +826,7 @@ mod tests {
     #[test]
     fn pdf_is_well_formed() {
         let lib = demo();
-        let b = pdf(&lib.notes[0]);
+        let b = pdf(&lib.notes[0], Path::new(""), 0).unwrap();
         let s = String::from_utf8_lossy(&b);
         assert!(s.starts_with("%PDF-1.4") && s.ends_with("%%EOF\n"));
         assert_eq!(s.matches("/Type /Page ").count(), 1, "one sheet");

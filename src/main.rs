@@ -5,6 +5,7 @@
 mod app;
 mod canvas;
 mod doc;
+mod pdf;
 mod pen;
 mod theme;
 mod views;
@@ -29,7 +30,7 @@ pub fn data_dir() -> PathBuf {
     std::env::var_os("OXINOTES_DATA").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| xdg("XDG_DATA_HOME", ".local/share"))
 }
 
-const USAGE: &str = "usage:\n  oxinotes                           open your notes\n  oxinotes --screenshot <file.png>   draw a demo notebook, save it as PNG, exit";
+const USAGE: &str = "usage:\n  oxinotes                           open your notes\n  oxinotes <file.pdf>                open a PDF to write on\n  oxinotes --screenshot <file.png>   draw a demo notebook, save it as PNG, exit";
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -38,6 +39,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let shot = args.iter().position(|a| a == "--screenshot").and_then(|k| args.get(k + 1)).map(PathBuf::from);
+    let open_pdf = args.iter().find(|a| a.to_lowercase().ends_with(".pdf")).map(PathBuf::from);
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Oxinotes")
         .with_app_id(env!("CARGO_PKG_NAME"))
@@ -53,5 +55,5 @@ fn main() -> eframe::Result {
         }
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(env!("CARGO_PKG_NAME"), options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot)))))
+    eframe::run_native(env!("CARGO_PKG_NAME"), options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot, open_pdf)))))
 }
