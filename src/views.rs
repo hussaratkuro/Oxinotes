@@ -3,7 +3,7 @@
 //! one, all in the theme's colours. Keyboard shortcuts, the command palette,
 //! dialogs and toasts work as in the other Oxi apps.
 
-use crate::app::{App, Folder, Intent, RenameWhat, Tool};
+use crate::app::{App, Folder, Intent, PickFor, RenameWhat, Tool};
 use crate::doc::{self, Paper};
 use crate::theme::Palette;
 use eframe::egui::{
@@ -108,7 +108,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Intent> {
 
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.base)).show(ui, |ui| {
         let r = ui.max_rect();
-        crate::canvas::show(app, ui, &pal, &mut out);
+        panes(app, ui, r, &pal, &mut out);
         if app.prefs.tools_shown {
             tool_palette(app, &ctx, r, &pal, &mut out);
         }
@@ -118,13 +118,134 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Intent> {
     quit_ask(app, &ctx, &pal, &mut out);
     rename(app, &ctx, &pal, &mut out);
     pdf_password(app, &ctx, &pal, &mut out);
+    note_chooser(app, &ctx, &pal, &mut out);
     palette(app, &ctx, &pal, &mut out);
     toast(app, &ctx, &pal);
     out
 }
 
+/// The open note, or two: side by side, or one above the other on a tall window.
+fn panes(app: &mut App, ui: &mut Ui, r: Rect, pal: &Palette, out: &mut Vec<Intent>) {
+    let Some(other) = app.other.as_ref().map(|o| o.cur.clone()) else {
+        crate::canvas::show(app, ui, r, true, pal, out);
+        return;
+    };
+    let (a, b) = if r.width() >= r.height() { r.split_left_right_at_fraction(0.5) } else { r.split_top_bottom_at_fraction(0.5) };
+    for (half, first) in [(a, true), (b, false)] {
+        let live = first == app.first;
+        let (head, body) = half.split_top_bottom_at_y(half.top() + 40.0);
+        if live {
+            crate::canvas::show(app, ui, body, true, pal, out);
+        } else {
+            app.with_other(|app| crate::canvas::show(app, ui, body, false, pal, out));
+            app.other_rect = body;
+        }
+        let id = if live { &app.cur } else { &other };
+        let title = app.lib.index(id).map(|i| app.lib.notes[i].title.clone()).unwrap_or_default();
+        let resp = ui.interact(head, Id::unique(("pane", first)), Sense::click()).on_hover_text("Use this note");
+        let close = Rect::from_min_max(pos2(head.right() - 44.0, head.top()), head.max);
+        let x = ui.interact(close, Id::unique(("pane-close", first)), Sense::click());
+        // Big enough for a finger: which note this side shows.
+        let change = Rect::from_min_max(pos2(close.left() - 104.0, head.top() + 4.0), pos2(close.left() - 4.0, head.bottom() - 4.0));
+        let ch = ui.interact(change, Id::unique(("pane-change", first)), Sense::click());
+        let (fill, text) = if live { (pal.mauve, pal.on_accent) } else { (pal.surface0, pal.text) };
+        ui.painter().rect_filled(head, CornerRadius::ZERO, fill);
+        let ink = if ch.hovered() { pal.surface1 } else { pal.base };
+        ui.painter().rect_filled(change, CornerRadius::same(8), ink.gamma_multiply(0.9));
+        ui.painter().text(change.center(), Align2::CENTER_CENTER, "\u{f0ec}  Change", medium(13.0), pal.text);
+        ui.painter_at(Rect::from_min_max(head.min, pos2(change.left() - 6.0, head.bottom()))).text(pos2(head.left() + 14.0, head.center().y), Align2::LEFT_CENTER, title, medium(14.0), text);
+        ui.painter().text(close.center(), Align2::CENTER_CENTER, "\u{f00d}", prop(17.0), text);
+        if ch.on_hover_text("Choose the note on this side").clicked() {
+            out.push(Intent::Pick(if live { PickFor::Live } else { PickFor::Other }));
+        } else if x.on_hover_text("Close this side").clicked() {
+            out.push(Intent::ClosePane(live));
+        } else if resp.clicked() && !live {
+            out.push(Intent::OtherPane);
+        }
+    }
+    let line = if a.right() < r.right() { [a.right_top(), a.right_bottom()] } else { [a.left_bottom(), a.right_bottom()] };
+    ui.painter().line_segment(line, Stroke::new(2.0, pal.overlay0));
+}
+
+/// A big list of the notes, for choosing one with a finger.
+fn note_chooser(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Intent>) {
+    let Some(to) = app.pick else { return };
+    let mut query = std::mem::take(&mut app.pick_query);
+    let app_ = &*app;
+    let other = app_.other.as_ref().map(|o| o.cur.as_str());
+    let title = |id: &str| app_.lib.index(id).map(|i| app_.lib.notes[i].title.clone()).unwrap_or_default();
+    let heading = match to {
+        PickFor::Beside => format!("Open next to “{}”", title(&app_.cur)),
+        PickFor::Live | PickFor::Other => "Show on this side".to_string(),
+    };
+    // The note already on the side being chosen for.
+    let here = if to == PickFor::Other { other.unwrap_or_default() } else { app_.cur.as_str() };
+    let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
+    let mut list: Vec<usize> = (0..app_.lib.notes.len())
+        .filter(|&i| {
+            let n = &app_.lib.notes[i];
+            let text = format!("{} {} {}", n.title, n.notebook, n.typed()).to_lowercase();
+            words.iter().all(|w| text.contains(w))
+        })
+        .collect();
+    list.sort_by_key(|&i| std::cmp::Reverse(app_.lib.notes[i].modified));
+    let screen = ctx.content_rect();
+    let sheet = crate::canvas::Sheet::of(pal);
+    let mut chosen = None;
+    let mut cancel = false;
+    let resp = egui::Modal::new(Id::unique("note-chooser")).show(ctx, |ui| {
+        ui.set_width((screen.width() - 40.0).clamp(280.0, 560.0));
+        ui.heading(heading.as_str());
+        ui.add_space(8.0);
+        ui.add(egui::TextEdit::singleline(&mut query).hint_text("\u{f002}  Search notes").desired_width(f32::INFINITY).min_size(vec2(0.0, 34.0)));
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().max_height((screen.height() * 0.62).max(200.0)).show(ui, |ui| {
+            for &i in &list {
+                let n = &app_.lib.notes[i];
+                let is_here = n.id == here;
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), if is_here { Sense::hover() } else { Sense::click() });
+                let p = ui.painter_at(rect);
+                if resp.hovered() || resp.is_pointer_button_down_on() {
+                    p.rect_filled(rect, CornerRadius::same(10), pal.surface0);
+                }
+                let thumb = Rect::from_min_size(rect.min + vec2(8.0, 6.0), vec2(48.0, 60.0));
+                p.rect_filled(thumb, CornerRadius::same(4), sheet.bg);
+                crate::canvas::paint_thumbnail(&p, &n.pages[0], sheet, thumb, &mut app_.pdf.borrow_mut());
+                p.rect_stroke(thumb, CornerRadius::same(4), Stroke::new(1.0, pal.surface1), egui::StrokeKind::Inside);
+                let x = thumb.right() + 14.0;
+                let color = if is_here { pal.overlay1 } else { pal.text };
+                p.text(pos2(x, rect.top() + 24.0), Align2::LEFT_CENTER, n.title.as_str(), medium(15.0), color);
+                let side = if is_here {
+                    "  ·  on this side"
+                } else if other == Some(n.id.as_str()) || (to == PickFor::Other && n.id == app_.cur) {
+                    "  ·  on the other side: they swap"
+                } else {
+                    ""
+                };
+                p.text(pos2(x, rect.top() + 48.0), Align2::LEFT_CENTER, format!("{}  ·  {}{side}", n.notebook, when(n.modified)), prop(12.5), pal.overlay1);
+                if resp.clicked() {
+                    chosen = Some(n.id.clone());
+                }
+            }
+            if list.is_empty() {
+                ui.label(RichText::new("No notes match.").color(pal.overlay1));
+            }
+        });
+        ui.add_space(8.0);
+        if ui.add(egui::Button::new(RichText::new("Cancel").size(15.0)).min_size(vec2(120.0, 40.0))).clicked() {
+            cancel = true;
+        }
+    });
+    app.pick_query = query;
+    if let Some(id) = chosen {
+        out.push(Intent::Chosen(id));
+    } else if cancel || resp.should_close() {
+        app.pick = None;
+    }
+}
+
 fn keyboard(app: &mut App, ctx: &egui::Context, out: &mut Vec<Intent>) {
-    let modal = app.confirm.is_some() || app.palette_open || app.rename.is_some() || app.quit_ask || app.pdf_ask.is_some();
+    let modal = app.confirm.is_some() || app.palette_open || app.rename.is_some() || app.quit_ask || app.pdf_ask.is_some() || app.pick.is_some();
     let typing = ctx.text_edit_focused();
     if !modal && !typing {
         ctx.memory_mut(|m| {
@@ -257,6 +378,9 @@ fn note_menu(app: &App, ui: &mut Ui, id: &str, pal: &Palette, out: &mut Vec<Inte
             }
         }
     });
+    if ui.button("\u{f24d}  Open next to the other note").clicked() {
+        out.push(Intent::OpenBeside(id.into()));
+    }
     if ui.button("\u{f1c1}  Export as PDF").on_hover_text("Saved in your Documents folder, under Oxinotes").clicked() {
         out.push(Intent::Export(id.into()));
     }
@@ -285,14 +409,22 @@ fn toolbar(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
             }
             ui.add_space(8.0);
         }
-        let unsaved = app.note().dirty;
-        if bar_icon(ui, "\u{f0c7}", unsaved, false, pal, if unsaved { "Save (Ctrl+S)" } else { "Saved" }).clicked() {
+        let wide = full.width() > 610.0;
+        let unsaved = !app.unsaved().is_empty();
+        let tip = if unsaved { "Save your changes (Ctrl+S)" } else { "Everything is saved" };
+        let save = if full.width() > 530.0 {
+            let b = if unsaved { primary("\u{f0c7}  Save", pal) } else { egui::Button::new(RichText::new("\u{f00c}  Saved").color(pal.overlay1)) };
+            ui.add_enabled(unsaved, b.min_size(vec2(84.0, 32.0))).on_hover_text(tip)
+        } else {
+            bar_icon(ui, "\u{f0c7}", unsaved, false, pal, tip)
+        };
+        if save.clicked() {
             out.push(Intent::Save);
         }
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         let tip = "Open a PDF to write on (Ctrl+O)";
         // With its name where there's room.
-        let pdf = if full.width() > 560.0 { ui.add(primary("\u{f1c1}  Open PDF", pal).min_size(vec2(0.0, 32.0))).on_hover_text(tip) } else { bar_icon(ui, "\u{f1c1}", true, false, pal, tip) };
+        let pdf = if wide { ui.add(primary("\u{f1c1}  Open PDF", pal).min_size(vec2(0.0, 32.0))).on_hover_text(tip) } else { bar_icon(ui, "\u{f1c1}", true, false, pal, tip) };
         if pdf.clicked() {
             out.push(Intent::OpenPdf);
         }
@@ -308,6 +440,9 @@ fn toolbar(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
         }
         if bar_icon(ui, "\u{f044}", true, false, pal, "New note (Ctrl+N)").clicked() {
             out.push(Intent::NewNote(None));
+        }
+        if bar_icon(ui, "\u{f24d}", true, app.other.is_some(), pal, if app.other.is_some() { "Close the second note" } else { "Two notes side by side" }).clicked() {
+            out.push(Intent::ToggleSplit);
         }
         let more = bar_icon(ui, "\u{f141}", true, false, pal, "More");
         egui::Popup::menu(&more).show(|ui| more_menu(app, ui, &id, pal, out));
@@ -707,7 +842,15 @@ fn note_tiles(app: &App, ui: &mut Ui, list: &[usize], pal: &Palette, out: &mut V
             }
             p.rect_filled(band, CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 }, pal.surface0.gamma_multiply(0.92));
             let title = if n.favorite { format!("\u{f08d} {}", n.title) } else { n.title.clone() };
-            ui.painter_at(band.shrink2(vec2(10.0, 0.0))).text(pos2(band.left() + 10.0, band.center().y), Align2::LEFT_CENTER, title, medium(13.0), pal.text);
+            ui.painter_at(Rect::from_min_max(pos2(band.left() + 10.0, band.top()), pos2(band.right() - 36.0, band.bottom()))).text(pos2(band.left() + 10.0, band.center().y), Align2::LEFT_CENTER, title, medium(13.0), pal.text);
+            // A bin, big enough for a finger; it asks first.
+            let bin = Rect::from_min_max(pos2(band.right() - 34.0, band.top()), band.max);
+            let trash = ui.interact(bin, ui.scope_id().with(("bin", &n.id)), Sense::click());
+            let p = ui.painter();
+            p.text(bin.center(), Align2::CENTER_CENTER, "\u{f1f8}", prop(14.0), if trash.hovered() { pal.red } else { pal.subtext0 });
+            if trash.on_hover_text("Delete this note").clicked() {
+                out.push(Intent::DeleteNote(n.id.clone()));
+            }
             let edge = if sel { Stroke::new(2.5, pal.mauve) } else if resp.hovered() { Stroke::new(1.5, pal.overlay0) } else { Stroke::new(1.0, pal.surface1) };
             p.rect_stroke(tile, CornerRadius::same(12), edge, egui::StrokeKind::Inside);
             let unsaved = if n.dirty { "  ·  not saved" } else { "" };

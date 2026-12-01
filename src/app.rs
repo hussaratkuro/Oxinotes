@@ -144,6 +144,34 @@ pub enum Gesture {
     Move { page: usize, last: Pos2, source: Source },
 }
 
+impl Gesture {
+    pub fn source(&self) -> Option<Source> {
+        match self {
+            Gesture::None => None,
+            Gesture::Draw { source, .. } | Gesture::Erase { source, .. } | Gesture::Lasso { source, .. } | Gesture::Move { source, .. } => Some(*source),
+        }
+    }
+}
+
+/// Where a note chosen in the note chooser goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PickFor {
+    /// Next to the open note.
+    Beside,
+    /// Instead of the note in use, or the other one.
+    Live,
+    Other,
+}
+
+/// One of two notes side by side, while the other one is being used.
+pub struct Pane {
+    pub cur: String,
+    view: View,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    selection: Option<Selection>,
+}
+
 pub struct View {
     pub zoom: f32,
     /// The document point at the canvas's top-left corner.
@@ -261,11 +289,66 @@ impl Fingers {
     }
 }
 
+/// Longest tap, in seconds, and how far a finger may slip in one.
+const TAP: f64 = 0.3;
+const SLIP: f32 = 16.0;
+
+/// Spots several fingers tapping the canvas together. It sees every touch, also
+/// those held back while the pen is near, so undoing works pen in hand.
+#[derive(Default)]
+struct Taps {
+    on: Vec<(egui::TouchId, Pos2)>,
+    since: f64,
+    most: usize,
+    spoiled: bool,
+}
+
+impl Taps {
+    fn land(&mut self, id: egui::TouchId, at: Pos2, now: f64, on_canvas: bool) {
+        self.on.retain(|f| f.0 != id);
+        if self.on.is_empty() {
+            *self = Self { since: now, ..Self::default() };
+        }
+        self.on.push((id, at));
+        self.most = self.most.max(self.on.len());
+        self.spoiled |= !on_canvas;
+    }
+
+    fn slide(&mut self, id: egui::TouchId, at: Pos2) {
+        self.spoiled |= self.on.iter().any(|f| f.0 == id && f.1.distance(at) > SLIP);
+    }
+
+    /// How many fingers tapped, once the last one is up.
+    fn lift(&mut self, id: egui::TouchId, now: f64) -> Option<usize> {
+        self.on.retain(|f| f.0 != id);
+        let n = self.on.is_empty().then_some(self.most).filter(|n| self.may_be(now) && *n <= 3);
+        if self.on.is_empty() {
+            self.most = 0;
+        }
+        n
+    }
+
+    /// This could still become a tap.
+    fn may_be(&self, now: f64) -> bool {
+        self.most >= 2 && !self.spoiled && now - self.since < TAP
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Intent {
     NewNote(Option<String>),
     NewNotebook,
     Open(String),
+    /// Open a note next to the open one, or the latest other note, or close the second one.
+    OpenBeside(String),
+    ToggleSplit,
+    /// Choose a note in the big list, to go there.
+    Pick(PickFor),
+    Chosen(String),
+    /// Use the other of two notes side by side.
+    OtherPane,
+    /// Close one of two notes: the one in use (true) or the other.
+    ClosePane(bool),
     Rename(RenameWhat),
     RenameNow(RenameWhat, String),
     DeleteNote(String),
@@ -332,6 +415,13 @@ pub struct App {
     pub ctx: egui::Context,
     pub lib: Library,
     pub cur: String,
+    /// The second note, when two are side by side; the one in use comes first or second.
+    pub other: Option<Pane>,
+    pub first: bool,
+    pub other_rect: egui::Rect,
+    /// The note chooser is open, and what it's searching for.
+    pub pick: Option<PickFor>,
+    pub pick_query: String,
     pub prefs: Prefs,
     pub view: View,
     /// The page under the middle of the canvas.
@@ -370,10 +460,15 @@ pub struct App {
     rejected: Vec<egui::TouchId>,
     touches: Vec<(egui::TouchDeviceId, egui::TouchId)>,
     fingers: Fingers,
+    taps: Taps,
+    /// So many fingers just tapped the canvas.
+    pub tap: Option<usize>,
     pub finger_moves: Vec<FingerMove>,
     /// Where fingers may move the sheet.
     pub canvas_rect: egui::Rect,
     pub pen_seen: bool,
+    /// The phone as a drawing tablet, through Oxidroid.
+    pub tablet: Option<crate::tablet::Tablet>,
     shot: Option<(PathBuf, u32)>,
     shot_rx: Option<Receiver<Result<(), String>>>,
     quitting: bool,
@@ -397,6 +492,11 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             lib,
             cur,
+            other: None,
+            first: true,
+            other_rect: egui::Rect::NOTHING,
+            pick: None,
+            pick_query: String::new(),
             prefs,
             view: View { zoom: 1.0, off: Vec2::ZERO, rot: 0.0, twist: 0.0, fit: true, show_all: false },
             page: 0,
@@ -430,9 +530,12 @@ impl App {
             rejected: vec![],
             touches: vec![],
             fingers: Fingers::default(),
+            taps: Taps::default(),
+            tap: None,
             finger_moves: vec![],
             canvas_rect: egui::Rect::NOTHING,
             pen_seen: false,
+            tablet: shot.is_none().then(|| crate::tablet::Tablet::start(&cc.egui_ctx)),
             shot: shot.map(|p| (p, 0)),
             shot_rx: None,
             quitting: false,
@@ -460,6 +563,11 @@ impl App {
     pub fn note_mut(&mut self) -> &mut Note {
         let i = self.lib.index(&self.cur).unwrap_or(0);
         &mut self.lib.notes[i]
+    }
+
+    /// How many fingers are on the canvas.
+    pub fn fingers(&self) -> usize {
+        self.fingers.on.len()
     }
 
     pub fn pen_ready(&self) -> bool {
@@ -537,6 +645,11 @@ impl App {
         if self.lib.index(&id).is_none() {
             return;
         }
+        // A note is open once; the other side has it already.
+        if self.other.as_ref().is_some_and(|o| o.cur == id) {
+            self.use_other();
+            return;
+        }
         self.finish_edit();
         self.cur = id;
         self.undo.clear();
@@ -561,6 +674,63 @@ impl App {
 
     pub fn notebook(&self) -> String {
         self.note().notebook.clone()
+    }
+
+    /// Puts the other note in place of the one in use.
+    fn swap(&mut self) {
+        if let Some(o) = &mut self.other {
+            std::mem::swap(&mut self.cur, &mut o.cur);
+            std::mem::swap(&mut self.view, &mut o.view);
+            std::mem::swap(&mut self.undo, &mut o.undo);
+            std::mem::swap(&mut self.redo, &mut o.redo);
+            std::mem::swap(&mut self.selection, &mut o.selection);
+        }
+    }
+
+    fn use_other(&mut self) {
+        if self.other.is_none() {
+            return;
+        }
+        self.finish_edit();
+        self.gesture = Gesture::None;
+        self.swap();
+        std::mem::swap(&mut self.canvas_rect, &mut self.other_rect);
+        self.first = !self.first;
+    }
+
+    /// Draws the other note as if it were the open one.
+    pub fn with_other(&mut self, draw: impl FnOnce(&mut Self)) {
+        let (editing, gesture) = (self.editing.take(), std::mem::replace(&mut self.gesture, Gesture::None));
+        self.swap();
+        draw(self);
+        self.swap();
+        (self.editing, self.gesture) = (editing, gesture);
+    }
+
+    /// Moves the open note to one side, so another can open next to it.
+    fn split(&mut self) {
+        self.finish_edit();
+        let fresh = View { zoom: 1.0, off: Vec2::ZERO, rot: 0.0, twist: 0.0, fit: true, show_all: false };
+        let mut view = std::mem::replace(&mut self.view, fresh);
+        view.fit = true;
+        self.other = Some(Pane { cur: std::mem::take(&mut self.cur), view, undo: std::mem::take(&mut self.undo), redo: std::mem::take(&mut self.redo), selection: self.selection.take() });
+        self.other_rect = egui::Rect::NOTHING;
+        self.first = false;
+    }
+
+    fn unsplit(&mut self) {
+        self.other = None;
+        self.other_rect = egui::Rect::NOTHING;
+        self.first = true;
+        self.view.fit = true;
+    }
+
+    /// Something presses or scrolls here: if that's on the other note, it's the one in use now.
+    fn aim(&mut self, ctx: &egui::Context, at: Pos2) {
+        let busy = !matches!(self.gesture, Gesture::None) || !self.fingers.on.is_empty() || self.samples.iter().any(|s| matches!(s.phase, Phase::Down | Phase::Move));
+        if !busy && self.other_rect.contains(at) && ctx.layer_id_at(at).is_none_or(|l| l.order == egui::Order::Background) {
+            self.use_other();
+        }
     }
 
     fn start_pdf(&mut self, path: Option<PathBuf>, password: String) {
@@ -642,6 +812,64 @@ impl App {
             }
             Intent::NewNotebook => self.rename = Some((RenameWhat::NewNotebook, String::new())),
             Intent::Open(id) => self.open(id),
+            Intent::OpenBeside(id) => {
+                if id == self.cur {
+                    self.toast("That note is open already; choose another one to go next to it", true);
+                } else if self.other.is_some() {
+                    // It replaces the one not in use, unless it's there already.
+                    self.use_other();
+                    if id != self.cur {
+                        self.open(id);
+                    }
+                } else {
+                    self.split();
+                    self.open(id);
+                }
+            }
+            Intent::ToggleSplit => {
+                if self.other.is_some() {
+                    self.unsplit();
+                    return;
+                }
+                // With nothing else to show, a new note goes next to it.
+                if self.lib.notes.iter().all(|n| n.id == self.cur) {
+                    let nb = self.notebook();
+                    self.split();
+                    self.apply(Intent::NewNote(Some(nb)));
+                } else {
+                    self.apply(Intent::Pick(PickFor::Beside));
+                }
+            }
+            Intent::Pick(to) => {
+                self.finish_edit();
+                self.pick = Some(to);
+                self.pick_query.clear();
+            }
+            Intent::Chosen(id) => {
+                let Some(to) = self.pick.take() else { return };
+                let other = self.other.as_ref().map(|o| o.cur.clone());
+                match to {
+                    PickFor::Beside if other.is_none() => self.apply(Intent::OpenBeside(id)),
+                    // Chosen for this side from the other one: the two change places.
+                    _ if Some(&id) == other.as_ref() && to != PickFor::Other || id == self.cur && to == PickFor::Other => {
+                        self.finish_edit();
+                        self.gesture = Gesture::None;
+                        self.swap();
+                    }
+                    PickFor::Beside | PickFor::Other => {
+                        self.use_other();
+                        self.open(id);
+                    }
+                    PickFor::Live => self.open(id),
+                }
+            }
+            Intent::OtherPane => self.use_other(),
+            Intent::ClosePane(mine) => {
+                if mine {
+                    self.use_other();
+                }
+                self.unsplit();
+            }
             Intent::Rename(w) => {
                 let text = match &w {
                     RenameWhat::Note(id) => self.lib.index(id).map(|i| self.lib.notes[i].title.clone()).unwrap_or_default(),
@@ -943,6 +1171,7 @@ impl App {
         let mut v: Vec<(String, Intent)> = vec![
             ("New note (Ctrl+N)".into(), Intent::NewNote(None)),
             ("Open a PDF to write on… (Ctrl+O)".into(), Intent::OpenPdf),
+            (if self.other.is_some() { "Close the second note" } else { "Two notes side by side" }.into(), Intent::ToggleSplit),
             ("New notebook… (Ctrl+Shift+N)".into(), Intent::NewNotebook),
             ("Pen (P)".into(), Intent::SetTool(Tool::Pen)),
             ("Highlighter (H)".into(), Intent::SetTool(Tool::Marker)),
@@ -1003,7 +1232,9 @@ impl App {
     }
 
     fn pen_recent(&self) -> bool {
-        self.pen_near || self.last_pen.is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+        // A pen near the screen never holds still; if nothing comes it has gone unnoticed.
+        let ms = if self.pen_near { 3000 } else { 400 };
+        self.last_pen.is_some_and(|t| t.elapsed() < Duration::from_millis(ms))
     }
 
     /// Sort this frame's input into pen, finger and mouse reports for the
@@ -1012,12 +1243,16 @@ impl App {
     fn sort_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         use egui::{Event, TouchPhase};
         let palm = self.pen_recent();
+        let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
         let mut out = Vec::with_capacity(raw.events.len());
         // Pointer events egui makes from a touch follow the touch event.
         let (mut tail, mut tail_dropped) = (0, false);
         for ev in std::mem::take(&mut raw.events) {
             match &ev {
                 Event::Touch { device_id, id, phase, pos, .. } => {
+                    if *phase == TouchPhase::Start {
+                        self.aim(ctx, *pos);
+                    }
                     match phase {
                         TouchPhase::Start => self.touches.push((*device_id, *id)),
                         TouchPhase::End | TouchPhase::Cancel => self.touches.retain(|t| t.1 != *id),
@@ -1037,12 +1272,34 @@ impl App {
                         }
                     };
                     match phase {
+                        TouchPhase::Start => {
+                            let on_canvas = self.canvas_rect.contains(*pos) && ctx.layer_id_at(*pos).is_none_or(|l| l.order == egui::Order::Background);
+                            self.taps.land(*id, *pos, now, on_canvas);
+                        }
+                        TouchPhase::Move => self.taps.slide(*id, *pos),
+                        TouchPhase::End => self.tap = self.taps.lift(*id, now).or(self.tap),
+                        TouchPhase::Cancel => {
+                            self.taps.spoiled = true;
+                            self.taps.lift(*id, now);
+                        }
+                    }
+                    match phase {
                         TouchPhase::Start if !drop => {
                             if self.canvas_rect.contains(*pos) && ctx.layer_id_at(*pos).is_none_or(|l| l.order == egui::Order::Background) {
                                 self.fingers.land(*id, *pos);
+                                // A second finger moves or taps, so the first wasn't drawing.
+                                if self.fingers.on.len() > 1 && matches!(self.gesture, Gesture::Draw { source: Source::Touch, .. } | Gesture::Lasso { source: Source::Touch, .. }) {
+                                    self.gesture = Gesture::None;
+                                }
                             }
                         }
-                        TouchPhase::Move if !drop => self.finger_moves.extend(self.fingers.slide(*id, *pos)),
+                        TouchPhase::Move if !drop => {
+                            let m = self.fingers.slide(*id, *pos);
+                            // A tap doesn't move the sheet.
+                            if !self.taps.may_be(now) {
+                                self.finger_moves.extend(m);
+                            }
+                        }
                         TouchPhase::Start | TouchPhase::Move => {}
                         TouchPhase::End | TouchPhase::Cancel => self.fingers.lift(*id),
                     }
@@ -1062,10 +1319,19 @@ impl App {
                 }
                 Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone => {
                     // A pen the compositor also sends as a mouse is already handled below.
-                    if self.pen_near && self.pen_ready() {
+                    if let Event::PointerButton { pos, pressed: true, .. } = &ev {
+                        self.aim(ctx, *pos);
+                    }
+                    let release = matches!(ev, Event::PointerButton { pressed: false, .. }) && self.mouse_down;
+                    if self.pen_near && palm && self.pen_ready() && !release {
                         continue;
                     }
                     self.pointer_sample(&ev, Source::Mouse);
+                }
+                Event::MouseWheel { .. } => {
+                    if let Some(h) = self.hover {
+                        self.aim(ctx, h.0);
+                    }
                 }
                 _ => {}
             }
@@ -1100,9 +1366,13 @@ impl App {
                 if matches!(self.gesture, Gesture::Draw { source: Source::Touch, .. } | Gesture::Erase { source: Source::Touch, .. } | Gesture::Lasso { source: Source::Touch, .. } | Gesture::Move { source: Source::Touch, .. }) {
                     self.gesture = Gesture::None;
                 }
+                self.taps.spoiled |= matches!(e.phase, Phase::Down | Phase::Move);
                 self.pen_near = e.phase != Phase::Leave;
                 self.last_pen = Some(Instant::now());
                 let pos = egui::pos2(e.x / zoom, e.y / zoom);
+                if e.phase == Phase::Down {
+                    self.aim(ctx, pos);
+                }
                 self.samples.push(Sample { phase: e.phase, pos, pressure: e.pressure, source: Source::Pen, eraser: e.eraser });
                 self.hover = (e.phase != Phase::Leave).then_some((pos, Source::Pen, e.eraser));
                 out.extend(pen::as_pointer(&e, zoom, mods));
@@ -1183,6 +1453,10 @@ impl eframe::App for App {
         for it in intents {
             self.apply(it);
         }
+        // Two different notes, both still there.
+        if self.other.as_ref().is_some_and(|o| o.cur == self.cur || self.lib.index(&o.cur).is_none()) {
+            self.unsplit();
+        }
     }
 }
 
@@ -1215,6 +1489,26 @@ mod tests {
         let m = f.slide(TouchId(2), pos2(290.0, 85.0)).unwrap();
         assert_eq!((m.fingers, m.by, m.zoom), (1, vec2(10.0, 5.0), 1.0));
         assert!(f.slide(TouchId(9), pos2(0.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn finger_taps() {
+        let p = |k: u64| pos2(100.0 * k as f32, 200.0);
+        // Lands so many fingers, slides the last one and lifts them after a while.
+        let tap = |n: u64, slide: f32, secs: f64, on_canvas: bool| {
+            let mut t = Taps::default();
+            (1..=n).for_each(|k| t.land(TouchId(k), p(k), 5.0, on_canvas));
+            t.slide(TouchId(n), p(n) + vec2(slide, 0.0));
+            (1..=n).filter_map(|k| t.lift(TouchId(k), 5.0 + secs)).last()
+        };
+        assert_eq!((tap(2, 3.0, 0.15, true), tap(3, 0.0, 0.2, true)), (Some(2), Some(3)));
+        assert_eq!((tap(1, 0.0, 0.1, true), tap(4, 0.0, 0.1, true)), (None, None));
+        assert_eq!((tap(2, 40.0, 0.15, true), tap(2, 0.0, 0.8, true), tap(2, 0.0, 0.1, false)), (None, None, None), "a pinch, a long hold, off the sheet");
+        // The next tap counts again after a spoiled one.
+        let mut t = Taps { spoiled: true, ..Taps::default() };
+        t.land(TouchId(1), p(1), 9.0, true);
+        t.land(TouchId(2), p(2), 9.05, true);
+        assert_eq!((t.lift(TouchId(2), 9.1), t.lift(TouchId(1), 9.12)), (None, Some(2)));
     }
 
     #[test]

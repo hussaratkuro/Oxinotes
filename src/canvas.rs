@@ -261,11 +261,11 @@ fn effective_tool(app: &App, eraser: bool) -> Tool {
     if eraser { Tool::Eraser } else { app.prefs.tool }
 }
 
-pub fn show(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
-    let rect = ui.available_rect_before_wrap();
-    let resp = ui.interact(rect, Id::unique("canvas"), Sense::click_and_drag());
+/// The open note in `rect`; only the `live` one of two side by side takes input.
+pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, live: bool, pal: &Palette, out: &mut Vec<Intent>) {
+    let resp = ui.interact(rect, Id::unique(("canvas", live)), Sense::click_and_drag());
     let ctx = ui.ctx().clone();
-    let modal = app.confirm.is_some() || app.rename.is_some() || app.palette_open || app.quit_ask || app.pdf_ask.is_some();
+    let modal = app.confirm.is_some() || app.rename.is_some() || app.palette_open || app.quit_ask || app.pdf_ask.is_some() || app.pick.is_some();
 
     if app.view.fit || app.view.show_all {
         let v = &mut app.view;
@@ -297,7 +297,7 @@ pub fn show(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
 
     // Moving around: wheel (Shift for sideways), Ctrl+wheel and touchpad pinch, middle-button drags.
     let hovered = resp.hovered() || resp.dragged();
-    if hovered && !modal {
+    if live && hovered && !modal {
         let (scroll, zoom, ptr, mt, middle) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.multi_touch(), i.pointer.middle_down().then(|| i.pointer.delta())));
         // A touchscreen's own pinches are handled below.
         if mt.is_none() {
@@ -312,8 +312,10 @@ pub fn show(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
     }
 
     // Fingers: one moves the sheet (unless fingers draw), two or more also zoom and turn it.
-    app.canvas_rect = rect;
-    for m in std::mem::take(&mut app.finger_moves) {
+    if live {
+        app.canvas_rect = rect;
+    }
+    for m in if live { std::mem::take(&mut app.finger_moves) } else { vec![] } {
         if modal || (m.fingers < 2 && app.prefs.finger_draws) {
             continue;
         }
@@ -324,15 +326,21 @@ pub fn show(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
         app.keep_turn();
     }
 
+    // Two fingers tapping undo, three redo.
+    if let Some(n) = app.tap.take_if(|_| live).filter(|_| !modal) {
+        out.push(if n == 2 { Intent::Undo } else { Intent::Redo });
+    }
+
     let z = app.view.zoom;
     let map = Map { rect, off: app.view.off, z, rot: app.view.turned() };
     app.page = SHEET;
 
     // Input.
-    let samples = std::mem::take(&mut app.samples);
+    let samples = if live { std::mem::take(&mut app.samples) } else { vec![] };
     for s in samples {
         handle(app, &ctx, &map, rect, modal, s);
     }
+    let fresh = live && tablet(app, map.visible(), out);
 
     // Paint.
     let painter = ui.painter_at(rect);
@@ -355,6 +363,9 @@ pub fn show(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
                 paint_stroke(&painter, stroke, sheet.of_stroke(page, stroke), z, app.prefs.pressure, mapf, feather);
             }
         }
+        if let Some((stroke, _)) = app.tablet.as_ref().and_then(|t| t.stroke.as_ref()).filter(|_| live && !marker) {
+            paint_stroke(&painter, stroke, sheet.of_stroke(page, stroke), z, app.prefs.pressure, mapf, feather);
+        }
     }
     for (k, t) in page.texts.iter().enumerate() {
         if app.editing != Some((SHEET, k)) && t.rect().intersects(vis) {
@@ -368,7 +379,7 @@ pub fn show(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
         }
     }
     // When the writing is out of sight, offer the way back.
-    if page.bounds().is_some_and(|b| !b.intersects(vis)) {
+    if live && page.bounds().is_some_and(|b| !b.intersects(vis)) {
         let at = Rect::from_center_size(pos2(rect.center().x, rect.top() + 28.0), vec2(170.0, 32.0));
         let r = ui.interact(at, Id::unique("back-to-writing"), Sense::click());
         painter.rect_filled(at, CornerRadius::same(16), if r.hovered() { pal.surface1 } else { pal.surface0 });
@@ -378,6 +389,13 @@ pub fn show(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
         }
     }
 
+    if !live {
+        return;
+    }
+    if let Some(mut t) = app.tablet.take() {
+        t.preview(app.note(), vis, sheet.bg, sheet.text, fresh);
+        app.tablet = Some(t);
+    }
     straighten(app, &ctx, rect, pal, out);
     selection_ui(app, &ctx, &map, &painter, pal, out);
     text_editor(app, &ctx, &map, sheet);
@@ -389,7 +407,7 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
     let pressure = if app.prefs.pressure && s.source == Source::Pen { s.pressure } else { 0.5 };
     match s.phase {
         Phase::Down => {
-            if !matches!(app.gesture, Gesture::None) || modal || !rect.contains(s.pos) {
+            if modal || !rect.contains(s.pos) {
                 return;
             }
             if ctx.layer_id_at(s.pos).is_some_and(|l| l.order != egui::Order::Background) {
@@ -397,6 +415,15 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
             }
             if s.source == Source::Touch && !app.prefs.finger_draws {
                 return;
+            }
+            if s.source == Source::Touch && app.fingers() > 1 {
+                return;
+            }
+            // Its end got lost if the same thing presses again; the pen always gets to draw.
+            match app.gesture.source() {
+                None => {}
+                Some(from) if from == s.source || s.source == Source::Pen => finish(app, ctx),
+                Some(_) => return,
             }
             let tool = effective_tool(app, s.eraser);
             if tool != Tool::Text {
@@ -476,43 +503,94 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
             _ => {}
         },
         Phase::Up | Phase::Leave => {
-            let mine = match &app.gesture {
-                Gesture::None => false,
-                Gesture::Draw { source, .. } | Gesture::Erase { source, .. } | Gesture::Lasso { source, .. } | Gesture::Move { source, .. } => *source == s.source,
-            };
-            if !mine || (s.phase == Phase::Leave && s.source != Source::Mouse) {
+            if app.gesture.source() != Some(s.source) || (s.phase == Phase::Leave && s.source != Source::Mouse) {
                 return;
             }
-            match std::mem::replace(&mut app.gesture, Gesture::None) {
-                Gesture::Draw { page, mut stroke, .. } => {
-                    if ctx.input(|i| i.modifiers.shift) && stroke.pts.len() > 1 {
-                        let (a, b) = (stroke.pts[0], *stroke.pts.last().unwrap());
-                        stroke.pts = vec![a, b];
-                    } else {
-                        doc::smooth(&mut stroke.pts);
-                    }
-                    app.snapshot_page(page);
-                    app.note_mut().pages[page].strokes.push(stroke);
-                    app.changed();
-                }
-                Gesture::Erase { .. } | Gesture::Move { .. } => app.changed(),
-                Gesture::Lasso { page, pts, .. } => {
-                    let pg = &app.note().pages[page];
-                    let strokes: Vec<usize> = (0..pg.strokes.len())
-                        .filter(|&i| {
-                            let s = &pg.strokes[i];
-                            let inside = s.pts.iter().filter(|q| doc::point_in_poly(pos2(q[0], q[1]), &pts)).count();
-                            inside * 2 >= s.pts.len().max(1)
-                        })
-                        .collect();
-                    let texts: Vec<usize> = (0..pg.texts.len()).filter(|&i| doc::point_in_poly(pg.texts[i].rect().center(), &pts)).collect();
-                    let sel = Selection { page, strokes, texts };
-                    app.selection = (!sel.is_empty()).then_some(sel);
-                }
-                Gesture::None => {}
-            }
+            finish(app, ctx);
         }
         Phase::Hover => {}
+    }
+}
+
+/// What the phone drew since the last frame; true when it wants a fresh picture.
+fn tablet(app: &mut App, vis: Rect, out: &mut Vec<Intent>) -> bool {
+    use crate::tablet::In;
+    let Some(mut t) = app.tablet.take() else { return false };
+    let mut fresh = false;
+    for m in t.take() {
+        match m {
+            In::Down { eraser, color, width, at } => {
+                t.area = vis;
+                let (c, w) = (color.unwrap_or(app.prefs.pen_color), width.unwrap_or(app.prefs.pen_sizes[app.prefs.pen_slot.min(2)]));
+                if let Some(p) = t.down(eraser, c, w, at) {
+                    app.snapshot_page(SHEET);
+                    erase(app, SHEET, p, app.prefs.erase_whole);
+                }
+            }
+            In::Move(pts) => {
+                for p in t.more(&pts) {
+                    erase(app, SHEET, p, app.prefs.erase_whole);
+                }
+            }
+            In::Up => {
+                if let Some(s) = t.up() {
+                    app.snapshot_page(SHEET);
+                    app.note_mut().pages[SHEET].strokes.push(s);
+                }
+                app.changed();
+            }
+            In::View(v) => {
+                t.view = v;
+                fresh = true;
+            }
+            In::Cmd(c) => match c.as_str() {
+                "undo" => out.push(Intent::Undo),
+                "redo" => out.push(Intent::Redo),
+                "next" | "prev" => {
+                    let n = app.lib.notes.len();
+                    let i = app.lib.index(&app.cur).unwrap_or(0);
+                    let j = if c == "next" { (i + 1) % n } else { (i + n - 1) % n };
+                    t.up();
+                    out.push(Intent::Open(app.lib.notes[j].id.clone()));
+                }
+                _ => {}
+            },
+            In::Hello => fresh = true,
+        }
+    }
+    app.tablet = Some(t);
+    fresh
+}
+
+/// Ends what is being done, keeping it.
+fn finish(app: &mut App, ctx: &egui::Context) {
+    match std::mem::replace(&mut app.gesture, Gesture::None) {
+        Gesture::Draw { page, mut stroke, .. } => {
+            if ctx.input(|i| i.modifiers.shift) && stroke.pts.len() > 1 {
+                let (a, b) = (stroke.pts[0], *stroke.pts.last().unwrap());
+                stroke.pts = vec![a, b];
+            } else {
+                doc::smooth(&mut stroke.pts);
+            }
+            app.snapshot_page(page);
+            app.note_mut().pages[page].strokes.push(stroke);
+            app.changed();
+        }
+        Gesture::Erase { .. } | Gesture::Move { .. } => app.changed(),
+        Gesture::Lasso { page, pts, .. } => {
+            let pg = &app.note().pages[page];
+            let strokes: Vec<usize> = (0..pg.strokes.len())
+                .filter(|&i| {
+                    let s = &pg.strokes[i];
+                    let inside = s.pts.iter().filter(|q| doc::point_in_poly(pos2(q[0], q[1]), &pts)).count();
+                    inside * 2 >= s.pts.len().max(1)
+                })
+                .collect();
+            let texts: Vec<usize> = (0..pg.texts.len()).filter(|&i| doc::point_in_poly(pg.texts[i].rect().center(), &pts)).collect();
+            let sel = Selection { page, strokes, texts };
+            app.selection = (!sel.is_empty()).then_some(sel);
+        }
+        Gesture::None => {}
     }
 }
 

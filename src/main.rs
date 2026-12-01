@@ -7,6 +7,7 @@ mod canvas;
 mod doc;
 mod pdf;
 mod pen;
+mod tablet;
 mod theme;
 mod views;
 

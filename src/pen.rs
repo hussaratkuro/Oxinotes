@@ -242,6 +242,10 @@ mod linux {
                         break;
                     }
                 }
+                // Without the pen's reports, let the mouse and fingers work on their own.
+                state.ready.store(false, Ordering::Relaxed);
+                state.tx.send(Tool::default().report(Phase::Up)).ok();
+                state.tx.send(Tool::default().report(Phase::Leave)).ok();
             })
             .map_err(|e| e.to_string())?;
         Ok(Some(Pen { rx, pinch, ready, stop, thread: Some(thread) }))
@@ -344,7 +348,10 @@ mod linux {
             let t = state.tools.entry(id).or_default();
             match event {
                 E::Type { tool_type } => t.eraser_end = matches!(tool_type, WEnum::Value(zwp_tablet_tool_v2::Type::Eraser)),
-                E::ProximityIn { .. } => t.near = true,
+                E::ProximityIn { .. } => {
+                    t.gone();
+                    t.near = true;
+                }
                 E::Down { .. } => t.down = true,
                 E::Up => t.down = false,
                 E::Motion { x, y } => {
