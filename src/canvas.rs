@@ -161,6 +161,7 @@ pub fn paint_thumbnail(p: &Painter, page: &Page, sheet: Sheet, area: Rect, pdf: 
     let map = Map { rect: area, off, z, rot: Rot2::IDENTITY };
     paint_paper(&p, page.paper, sheet, &map);
     paint_pdf(&p, page, &map, pdf);
+    paint_pictures(&p, page, &map, pdf);
     for marker in [true, false] {
         for s in page.strokes.iter().filter(|s| s.marker == marker) {
             let pts: Vec<Pos2> = s.pts.iter().step_by(2).chain(s.pts.last()).map(|q| map.screen(q[0], q[1])).collect();
@@ -211,6 +212,32 @@ fn paint_paper(p: &Painter, paper: Paper, sheet: Sheet, map: &Map) {
     }
 }
 
+/// Pictures put in the note, over the paper and under the writing.
+fn paint_pictures(p: &Painter, page: &Page, map: &Map, pdf: &mut Textures) {
+    let vis = map.visible();
+    for f in page.pictures.iter().filter(|f| f.rect().intersects(vis)) {
+        let c = map.corners(f.rect());
+        match pdf.get(p.ctx(), &f.file, f.px as f32, f.rect().width() * map.z * p.ctx().pixels_per_point()) {
+            Shown::Picture(id) => {
+                let mut m = Mesh::with_texture(id);
+                for (pos, uv) in c.into_iter().zip([pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)]) {
+                    m.vertices.push(epaint::Vertex { pos, uv, color: Color32::WHITE });
+                }
+                m.add_triangle(0, 1, 2);
+                m.add_triangle(0, 2, 3);
+                p.add(egui::Shape::mesh(m));
+            }
+            Shown::Missing => {
+                p.add(egui::Shape::convex_polygon(c.to_vec(), Color32::from_gray(90), epaint::PathStroke::NONE));
+                p.text(c[0] + (c[2] - c[0]) / 2.0, Align2::CENTER_CENTER, "This picture is missing", FontId::proportional((14.0 * map.z).max(6.0)), Color32::WHITE);
+            }
+            Shown::Loading => {
+                p.add(egui::Shape::convex_polygon(c.to_vec(), Color32::from_gray(128).gamma_multiply(0.3), epaint::PathStroke::NONE));
+            }
+        }
+    }
+}
+
 /// The pages of an opened PDF, under the writing.
 fn paint_pdf(p: &Painter, page: &Page, map: &Map, pdf: &mut Textures) {
     let vis = map.visible();
@@ -218,7 +245,7 @@ fn paint_pdf(p: &Painter, page: &Page, map: &Map, pdf: &mut Textures) {
         let c = map.corners(f.rect());
         // An edge, so pages show on a white theme too.
         p.add(egui::Shape::convex_polygon(c.to_vec(), Color32::WHITE, epaint::PathStroke::new(2.0, Color32::from_gray(170))));
-        match pdf.get(p.ctx(), &f.file, f.rect().width(), f.rect().width() * map.z * p.ctx().pixels_per_point()) {
+        match pdf.get(p.ctx(), &f.file, f.rect().width() * crate::pdf::SCALE, f.rect().width() * map.z * p.ctx().pixels_per_point()) {
             Shown::Picture(id) => {
                 let mut m = Mesh::with_texture(id);
                 for (pos, uv) in c.into_iter().zip([pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)]) {
@@ -254,7 +281,81 @@ pub fn selection_bounds(page: &Page, sel: &Selection) -> Rect {
             r = r.union(t.rect());
         }
     }
+    for &i in &sel.pictures {
+        if let Some(p) = page.pictures.get(i) {
+            r = r.union(p.rect());
+        }
+    }
     r
+}
+
+/// How far from the selection's corner (screen points) a press resizes it.
+const HANDLE: f32 = 22.0;
+
+/// What a press at `at` (on screen) picks up.
+enum Grab {
+    /// The selection's corner: resize it, from these bounds.
+    Resize(Rect),
+    /// Inside the selection.
+    Move,
+    /// This picture, with the lasso.
+    Picture(usize),
+}
+
+fn grab_at(app: &App, map: &Map, at: Pos2) -> Option<Grab> {
+    let page = &app.note().pages[SHEET];
+    let l = map.local(at);
+    if let Some(sel) = app.selection.as_ref().filter(|s| s.page == SHEET) {
+        let b = selection_bounds(page, sel);
+        if b.is_positive() {
+            if map.corners(b.expand(6.0))[2].distance(at) <= HANDLE {
+                return Some(Grab::Resize(b));
+            }
+            if b.expand(8.0).contains(l) {
+                return Some(Grab::Move);
+            }
+        }
+    }
+    (app.prefs.tool == Tool::Lasso).then(|| page.pictures.iter().rposition(|p| p.rect().contains(l))).flatten().map(Grab::Picture)
+}
+
+/// A press here (on screen) picks something up, rather than moving the sheet.
+pub fn grabbable(app: &App, at: Pos2) -> bool {
+    let map = Map { rect: app.canvas_rect, off: app.view.off, z: app.view.zoom, rot: app.view.turned() };
+    app.canvas_rect.contains(at) && grab_at(app, &map, at).is_some()
+}
+
+/// The middle of what's on screen, on the sheet, and how big that is.
+pub fn on_screen(app: &App) -> Rect {
+    Map { rect: app.canvas_rect, off: app.view.off, z: app.view.zoom, rot: app.view.turned() }.visible()
+}
+
+/// The page with what's selected grown by `f` away from `anchor`.
+fn scaled(mut page: Page, sel: &Selection, anchor: Pos2, f: f32) -> Page {
+    let at = |x: f32, y: f32| anchor + (pos2(x, y) - anchor) * f;
+    for &i in &sel.strokes {
+        if let Some(s) = page.strokes.get_mut(i) {
+            s.width *= f;
+            for q in &mut s.pts {
+                let p = at(q[0], q[1]);
+                (q[0], q[1]) = (p.x, p.y);
+            }
+        }
+    }
+    for &i in &sel.texts {
+        if let Some(t) = page.texts.get_mut(i) {
+            let p = at(t.pos[0], t.pos[1]);
+            t.pos = [p.x, p.y];
+            t.size *= f;
+        }
+    }
+    for &i in &sel.pictures {
+        if let Some(p) = page.pictures.get_mut(i) {
+            let o = at(p.rect[0], p.rect[1]);
+            p.rect = [o.x, o.y, p.rect[2] * f, p.rect[3] * f];
+        }
+    }
+    page
 }
 
 fn effective_tool(app: &App, eraser: bool) -> Tool {
@@ -265,7 +366,7 @@ fn effective_tool(app: &App, eraser: bool) -> Tool {
 pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, live: bool, pal: &Palette, out: &mut Vec<Intent>) {
     let resp = ui.interact(rect, Id::unique(("canvas", live)), Sense::click_and_drag());
     let ctx = ui.ctx().clone();
-    let modal = app.confirm.is_some() || app.rename.is_some() || app.palette_open || app.quit_ask || app.pdf_ask.is_some() || app.pick.is_some();
+    let modal = app.modal();
 
     if app.view.fit || app.view.show_all {
         let v = &mut app.view;
@@ -316,7 +417,7 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, live: bool, pal: &Palette, o
         app.canvas_rect = rect;
     }
     for m in if live { std::mem::take(&mut app.finger_moves) } else { vec![] } {
-        if modal || (m.fingers < 2 && app.prefs.finger_draws) {
+        if modal {
             continue;
         }
         if m.fingers >= 2 && matches!(app.gesture, Gesture::Draw { source: Source::Touch, .. } | Gesture::Lasso { source: Source::Touch, .. }) {
@@ -350,6 +451,7 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, live: bool, pal: &Palette, o
     let page = &app.note().pages[SHEET];
     paint_paper(&painter, page.paper, sheet, &map);
     paint_pdf(&painter, page, &map, &mut app.pdf.borrow_mut());
+    paint_pictures(&painter, page, &map, &mut app.pdf.borrow_mut());
     let mapf = |x: f32, y: f32| map.screen(x, y);
     let vis = map.visible();
     for marker in [true, false] {
@@ -380,13 +482,14 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, live: bool, pal: &Palette, o
     }
     // When the writing is out of sight, offer the way back.
     if live && page.bounds().is_some_and(|b| !b.intersects(vis)) {
-        let at = Rect::from_center_size(pos2(rect.center().x, rect.top() + 28.0), vec2(170.0, 32.0));
-        let r = ui.interact(at, Id::unique("back-to-writing"), Sense::click());
-        painter.rect_filled(at, CornerRadius::same(16), if r.hovered() { pal.surface1 } else { pal.surface0 });
-        painter.text(at.center(), Align2::CENTER_CENTER, "\u{f0b2}  Back to your notes", FontId::proportional(13.0), pal.mauve);
-        if r.clicked() {
-            out.push(Intent::PageZoom(None));
-        }
+        // Above the sheet, so a finger reaches it as a button.
+        let at = pos2(rect.center().x - 90.0, rect.top() + 12.0);
+        egui::Area::new(Id::unique("back-to-writing")).fixed_pos(at).order(egui::Order::Middle).show(&ctx, |ui| {
+            let text = RichText::new("\u{f0b2}  Back to your notes").size(13.0).color(pal.mauve);
+            if ui.add(egui::Button::new(text).fill(pal.surface0).corner_radius(CornerRadius::same(16)).min_size(vec2(180.0, 34.0))).clicked() {
+                out.push(Intent::PageZoom(None));
+            }
+        });
     }
 
     if !live {
@@ -413,7 +516,10 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
             if ctx.layer_id_at(s.pos).is_some_and(|l| l.order != egui::Order::Background) {
                 return;
             }
-            if s.source == Source::Touch && !app.prefs.finger_draws {
+            let (page, l) = (SHEET, map.local(s.pos));
+            let grab = grab_at(app, map, s.pos);
+            // A finger that doesn't draw only picks up what it lands on.
+            if s.source == Source::Touch && !app.prefs.finger_draws && grab.is_none() {
                 return;
             }
             if s.source == Source::Touch && app.fingers() > 1 {
@@ -429,17 +535,28 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
             if tool != Tool::Text {
                 app.finish_edit();
             }
-            let (page, l) = (SHEET, map.local(s.pos));
-            // Keep using the lasso's selection when pressing inside it.
-            if tool == Tool::Lasso {
-                if let Some(sel) = app.selection.clone() {
-                    let b = selection_bounds(&app.note().pages[sel.page], &sel).expand(8.0);
-                    if b.contains(l) {
-                        app.snapshot_page(sel.page);
-                        app.gesture = Gesture::Move { page: sel.page, last: l, source: s.source };
-                        return;
-                    }
+            // The selection's corner resizes it, inside it moves it, and the lasso picks up a picture.
+            match grab {
+                Some(Grab::Resize(b)) => {
+                    app.snapshot_page(page);
+                    let orig = Box::new(app.note().pages[page].clone());
+                    app.gesture = Gesture::Resize { page, anchor: b.min, corner: b.max, orig, source: s.source };
+                    return;
                 }
+                Some(Grab::Move) => {
+                    app.snapshot_page(page);
+                    app.gesture = Gesture::Move { page, last: l, source: s.source };
+                    return;
+                }
+                Some(Grab::Picture(i)) => {
+                    app.finish_edit();
+                    app.prefs.tool = Tool::Lasso;
+                    app.selection = Some(Selection { page, pictures: vec![i], ..Default::default() });
+                    app.snapshot_page(page);
+                    app.gesture = Gesture::Move { page, last: l, source: s.source };
+                    return;
+                }
+                None => {}
             }
             match tool {
                 Tool::Pen | Tool::Marker => {
@@ -498,6 +615,17 @@ fn handle(app: &mut App, ctx: &egui::Context, map: &Map, rect: Rect, modal: bool
                         pg.texts[i].pos[0] += d.x;
                         pg.texts[i].pos[1] += d.y;
                     }
+                    sel.pictures.iter().for_each(|&i| pg.pictures[i].translate(d.x, d.y));
+                }
+            }
+            Gesture::Resize { page, anchor, corner, orig, source } if *source == s.source => {
+                let (p, a, c) = (*page, *anchor, *corner);
+                let l = map.local(s.pos);
+                let d = c - a;
+                let f = ((l - a).dot(d) / d.length_sq().max(1.0)).clamp(0.05, 40.0);
+                let resized = orig.as_ref().clone();
+                if let Some(sel) = app.selection.clone() {
+                    app.note_mut().pages[p] = scaled(resized, &sel, a, f);
                 }
             }
             _ => {}
@@ -576,7 +704,7 @@ fn finish(app: &mut App, ctx: &egui::Context) {
             app.note_mut().pages[page].strokes.push(stroke);
             app.changed();
         }
-        Gesture::Erase { .. } | Gesture::Move { .. } => app.changed(),
+        Gesture::Erase { .. } | Gesture::Move { .. } | Gesture::Resize { .. } => app.changed(),
         Gesture::Lasso { page, pts, .. } => {
             let pg = &app.note().pages[page];
             let strokes: Vec<usize> = (0..pg.strokes.len())
@@ -587,7 +715,8 @@ fn finish(app: &mut App, ctx: &egui::Context) {
                 })
                 .collect();
             let texts: Vec<usize> = (0..pg.texts.len()).filter(|&i| doc::point_in_poly(pg.texts[i].rect().center(), &pts)).collect();
-            let sel = Selection { page, strokes, texts };
+            let pictures: Vec<usize> = (0..pg.pictures.len()).filter(|&i| doc::point_in_poly(pg.pictures[i].rect().center(), &pts)).collect();
+            let sel = Selection { page, strokes, texts, pictures };
             app.selection = (!sel.is_empty()).then_some(sel);
         }
         Gesture::None => {}
@@ -629,10 +758,12 @@ fn selection_ui(app: &mut App, ctx: &egui::Context, map: &Map, painter: &Painter
     let sr = Rect::from_points(&c);
     painter.add(egui::Shape::convex_polygon(c.to_vec(), pal.mauve.gamma_multiply(0.08), epaint::PathStroke::NONE));
     dashed_outline(painter, c, pal.mauve);
-    if matches!(app.gesture, Gesture::Move { .. }) {
+    // The corner handle that resizes it, big enough for a finger.
+    painter.circle(c[2], HANDLE * 0.45, pal.mauve, epaint::Stroke::new(2.0, Color32::WHITE));
+    if matches!(app.gesture, Gesture::Move { .. } | Gesture::Resize { .. }) {
         return;
     }
-    let n = sel.strokes.len() + sel.texts.len();
+    let n = sel.strokes.len() + sel.texts.len() + sel.pictures.len();
     let at = pos2(sr.left(), (sr.top() - 44.0).max(map.rect.top() + 4.0));
     egui::Area::new(Id::unique("selection-bar")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::NONE.fill(pal.mantle).stroke(epaint::Stroke::new(1.0, pal.surface1)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
@@ -731,5 +862,24 @@ fn brush_outline(app: &App, ctx: &egui::Context, painter: &Painter, rect: Rect, 
     painter.circle_stroke(pos, r.max(2.0), epaint::Stroke::new(1.0, col));
     if tool != Tool::Eraser {
         painter.circle_filled(pos, 1.2, col);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resizing_keeps_the_corner_still() {
+        let mut page = Page::new(doc::Paper::Blank);
+        page.pictures.push(doc::Picture { file: "p.png".into(), rect: [100.0, 100.0, 200.0, 100.0], px: 400 });
+        page.strokes.push(Stroke { color: doc::AUTO, width: 2.0, marker: false, pts: vec![[100.0, 100.0, 0.5], [300.0, 200.0, 0.5]] });
+        page.pictures.push(doc::Picture { file: "q.png".into(), rect: [0.0, 0.0, 10.0, 10.0], px: 10 });
+        let sel = Selection { page: 0, strokes: vec![0], pictures: vec![0], ..Default::default() };
+        let big = scaled(page.clone(), &sel, pos2(100.0, 100.0), 1.5);
+        assert_eq!(big.pictures[0].rect, [100.0, 100.0, 300.0, 150.0]);
+        assert_eq!(big.strokes[0].pts[1][..2], [400.0, 250.0]);
+        assert_eq!(big.strokes[0].width, 3.0);
+        assert_eq!(big.pictures[1], page.pictures[1], "what isn't selected stays");
     }
 }

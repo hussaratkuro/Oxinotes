@@ -147,6 +147,29 @@ impl PdfPage {
     }
 }
 
+/// A picture put in a note: its file in the library's `pdf` folder (beside the
+/// pictures of opened PDFs), where it lies on the sheet, and how many pixels wide
+/// the file is.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Picture {
+    pub file: String,
+    /// Left, top, width, height.
+    pub rect: [f32; 4],
+    pub px: u32,
+}
+
+impl Picture {
+    pub fn rect(&self) -> Rect {
+        let [x, y, w, h] = self.rect;
+        Rect::from_min_size(pos2(x, y), eframe::egui::vec2(w, h))
+    }
+
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        self.rect[0] += dx;
+        self.rect[1] += dy;
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Default)]
 pub struct Page {
     pub paper: Paper,
@@ -156,6 +179,8 @@ pub struct Page {
     pub texts: Vec<TextBox>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pdf: Vec<PdfPage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
 }
 
 impl Page {
@@ -170,7 +195,7 @@ impl Page {
 
     /// Where something is, written or a PDF's page, if anything is.
     pub fn bounds(&self) -> Option<Rect> {
-        let r = self.strokes.iter().map(Stroke::bbox).chain(self.texts.iter().map(TextBox::rect)).chain(self.pdf.iter().map(PdfPage::rect)).fold(Rect::NOTHING, |a, b| a.union(b));
+        let r = self.strokes.iter().map(Stroke::bbox).chain(self.texts.iter().map(TextBox::rect)).chain(self.pdf.iter().map(PdfPage::rect)).chain(self.pictures.iter().map(Picture::rect)).fold(Rect::NOTHING, |a, b| a.union(b));
         r.is_positive().then_some(r)
     }
 
@@ -461,7 +486,7 @@ impl Library {
     }
 
     pub fn delete_note(&mut self, id: &str) -> Result<(), String> {
-        let pictures = self.notes.iter().any(|n| n.id == id && n.pages.iter().any(|p| !p.pdf.is_empty()));
+        let pictures = self.notes.iter().any(|n| n.id == id && n.pages.iter().any(|p| !p.pdf.is_empty() || !p.pictures.is_empty()));
         self.notes.retain(|n| n.id != id);
         if self.persist {
             // Only a plain id names a folder of ours.
@@ -535,6 +560,11 @@ fn export_pages(page: &Page) -> Vec<(Page, Rect)> {
         o.1 = o.1.union(t.rect());
         o.0.texts.push(t.clone());
     }
+    for p in &page.pictures {
+        let o = &mut out[nearest(p.rect())];
+        o.1 = o.1.union(p.rect());
+        o.0.pictures.push(p.clone());
+    }
     out
 }
 
@@ -572,6 +602,10 @@ fn page_content(page: &Page, tone: Tone, area: Rect) -> Vec<u8> {
     for p in &page.pdf {
         let r = p.rect();
         put(format!("q {} 0 0 {} {} {} cm /Im Do Q", num(r.width() * K), num(r.height() * K), x(r.min.x), y(r.max.y)));
+    }
+    for (k, p) in page.pictures.iter().enumerate() {
+        let r = p.rect();
+        put(format!("q {} 0 0 {} {} {} cm /P{k} Do Q", num(r.width() * K), num(r.height() * K), x(r.min.x), y(r.max.y)));
     }
     put("1 J 1 j".into());
     // Highlighter under the ink, see-through, one path each so it doesn't darken where it overlaps itself.
@@ -624,6 +658,16 @@ fn page_content(page: &Page, tone: Tone, area: Rect) -> Vec<u8> {
     c
 }
 
+/// A picture as a PDF object: its pixels as a PNG compresses them, and what's see-through in it.
+fn image_object(w: u32, h: u32, colors: u8, data: &[u8], mask: Option<usize>) -> Vec<u8> {
+    let space = if colors == 1 { "/DeviceGray" } else { "/DeviceRGB" };
+    let mask = mask.map(|m| format!(" /SMask {m} 0 R")).unwrap_or_default();
+    let mut o = format!("<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace {space} /BitsPerComponent 8 /Interpolate true{mask} /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors {colors} /BitsPerComponent 8 /Columns {w} >> /Length {} >>\nstream\n", data.len()).into_bytes();
+    o.extend_from_slice(data);
+    o.extend_from_slice(b"\nendstream");
+    o
+}
+
 /// A vector PDF of the note: one page as large as what is written on it, or an
 /// opened PDF's pages (pictures from `pictures`) with the writing on them, turned
 /// clockwise by quarters.
@@ -637,6 +681,8 @@ pub fn pdf(note: &Note, pictures: &Path, quarter_turns: u32) -> Result<Vec<u8>, 
     objs.push(format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).into_bytes());
     objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
     objs.push(b"<< /Font << /F1 3 0 R >> /ExtGState << /GSm << /CA 0.4 /ca 0.4 >> /GSn << /CA 1 /ca 1 >> >> >>".to_vec());
+    // Pictures put in notes come after the pages' objects, numbered from here.
+    let (mut extra, mut next) = (vec![], 5 + 3 * n);
     for (i, (page, area)) in pages.iter().enumerate() {
         let area = *area;
         let picture = match page.pdf.first() {
@@ -646,7 +692,20 @@ pub fn pdf(note: &Note, pictures: &Path, quarter_turns: u32) -> Result<Vec<u8>, 
             }
             None => None,
         };
-        let res = if picture.is_some() { format!("<< /Font << /F1 3 0 R >> /ExtGState << /GSm << /CA 0.4 /ca 0.4 >> /GSn << /CA 1 /ca 1 >> >> /XObject << /Im {} 0 R >> >>", 7 + 3 * i) } else { "4 0 R".into() };
+        let mut xobjects = if picture.is_some() { format!("/Im {} 0 R ", 7 + 3 * i) } else { String::new() };
+        for (k, p) in page.pictures.iter().enumerate() {
+            let bytes = std::fs::read(pictures.join(&p.file)).map_err(|e| format!("a picture is missing: {e}"))?;
+            let (w, h, colour, alpha) = crate::pdf::picture_parts(&bytes).ok_or("a picture couldn't be read")?;
+            let mask = alpha.map(|a| {
+                extra.push(image_object(w, h, 1, &a, None));
+                next += 1;
+                next - 1
+            });
+            extra.push(image_object(w, h, 3, &colour, mask));
+            xobjects += &format!("/P{k} {next} 0 R ");
+            next += 1;
+        }
+        let res = if xobjects.is_empty() { "4 0 R".into() } else { format!("<< /Font << /F1 3 0 R >> /ExtGState << /GSm << /CA 0.4 /ca 0.4 >> /GSn << /CA 1 /ca 1 >> >> /XObject << {xobjects}>> >>") };
         objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Rotate {} /Resources {res} /Contents {} 0 R >>", num(area.width() * K), num(area.height() * K), quarter_turns * 90, 6 + 3 * i).into_bytes());
         let content = page_content(page, note.tone, area);
         let mut o = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
@@ -654,15 +713,11 @@ pub fn pdf(note: &Note, pictures: &Path, quarter_turns: u32) -> Result<Vec<u8>, 
         o.extend_from_slice(b"\nendstream");
         objs.push(o);
         objs.push(match picture {
-            Some((w, h, data)) => {
-                let mut o = format!("<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns {w} >> /Length {} >>\nstream\n", data.len()).into_bytes();
-                o.extend_from_slice(&data);
-                o.extend_from_slice(b"\nendstream");
-                o
-            }
+            Some((w, h, colors, data)) => image_object(w, h, colors, &data, None),
             None => b"null".to_vec(),
         });
     }
+    objs.extend(extra);
     let mut out = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
     let mut offsets = vec![];
     for (i, o) in objs.iter().enumerate() {
@@ -833,6 +888,41 @@ mod tests {
         let xref: usize = s.rsplit("startxref\n").next().unwrap().lines().next().unwrap().parse().unwrap();
         assert!(b[xref..].starts_with(b"xref"));
         std::fs::write(std::env::temp_dir().join("oxinotes-demo.pdf"), &b).unwrap();
+    }
+
+    /// A picture keeps its place through saving, older notes without pictures still
+    /// load, and the export carries it with what's see-through in it.
+    #[test]
+    fn pictures_save_load_and_export() {
+        let dir = std::env::temp_dir().join(format!("oxinotes-pics-{}", std::process::id()));
+        let (mut lib, _) = Library::load(dir.clone());
+        let id = lib.notes[0].id.clone();
+        // A 4×2 picture, its right half see-through.
+        let px: Vec<u8> = (0..8).flat_map(|i| [200, 10, 10, if i % 4 < 2 { 255 } else { 0 }]).collect();
+        std::fs::create_dir_all(lib.pdf_dir().join(&id)).unwrap();
+        image::save_buffer(lib.pdf_dir().join(&id).join("pic.png"), &px, 4, 2, image::ExtendedColorType::Rgba8).unwrap();
+        let pic = Picture { file: format!("{id}/pic.png"), rect: [10.0, 20.0, 400.0, 200.0], px: 4 };
+        lib.notes[0].pages[0].pictures.push(pic.clone());
+        lib.notes[0].touch();
+        lib.save_dirty().unwrap();
+        let (again, errors) = Library::load(dir.clone());
+        assert!(errors.is_empty());
+        assert_eq!(again.notes[0].pages[0].pictures, vec![pic]);
+        assert_eq!(again.notes[0].pages[0].bounds(), Some(Rect::from_min_size(pos2(10.0, 20.0), eframe::egui::vec2(400.0, 200.0))));
+        // A note written before pictures existed.
+        let old: Note = serde_json::from_str(r#"{"id":"a","title":"Old","notebook":"N","created":1,"modified":1,"pages":[{"paper":"Lined","strokes":[],"texts":[]}]}"#).unwrap();
+        assert!(old.pages[0].pictures.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("pictures"), "nothing new is written for notes without pictures");
+        let b = pdf(&again.notes[0], &again.pdf_dir(), 0).unwrap();
+        let s = String::from_utf8_lossy(&b);
+        assert!(s.contains("/P0 ") && s.contains("/P0 Do") && s.contains("/SMask") && s.contains("/DeviceGray"), "the picture and its see-through part");
+        let xref: usize = s.rsplit("startxref\n").next().unwrap().lines().next().unwrap().parse().unwrap();
+        assert!(b[xref..].starts_with(b"xref"));
+        // Deleting the note takes its pictures with it.
+        let mut again = again;
+        again.delete_note(&id).unwrap();
+        assert!(!again.pdf_dir().join(&id).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

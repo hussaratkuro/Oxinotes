@@ -5,6 +5,7 @@
 
 use crate::doc::{self, Library, Note, Page, Paper, Stroke, TextBox, Tone};
 use crate::pen::{self, Pen, Phase};
+use crate::touch::{self, FingerMove, Touches};
 use crate::theme::{Palette, Watcher};
 use eframe::egui::emath::{normalized_angle, Rot2};
 use eframe::egui::{self, Pos2, Vec2};
@@ -128,11 +129,12 @@ pub struct Selection {
     pub page: usize,
     pub strokes: Vec<usize>,
     pub texts: Vec<usize>,
+    pub pictures: Vec<usize>,
 }
 
 impl Selection {
     pub fn is_empty(&self) -> bool {
-        self.strokes.is_empty() && self.texts.is_empty()
+        self.strokes.is_empty() && self.texts.is_empty() && self.pictures.is_empty()
     }
 }
 
@@ -142,13 +144,15 @@ pub enum Gesture {
     Erase { page: usize, source: Source, whole: bool },
     Lasso { page: usize, pts: Vec<Pos2>, source: Source },
     Move { page: usize, last: Pos2, source: Source },
+    /// Growing or shrinking the selection from its corner, from the page as it was.
+    Resize { page: usize, anchor: Pos2, corner: Pos2, orig: Box<Page>, source: Source },
 }
 
 impl Gesture {
     pub fn source(&self) -> Option<Source> {
         match self {
             Gesture::None => None,
-            Gesture::Draw { source, .. } | Gesture::Erase { source, .. } | Gesture::Lasso { source, .. } | Gesture::Move { source, .. } => Some(*source),
+            Gesture::Draw { source, .. } | Gesture::Erase { source, .. } | Gesture::Lasso { source, .. } | Gesture::Move { source, .. } | Gesture::Resize { source, .. } => Some(*source),
         }
     }
 }
@@ -172,6 +176,7 @@ pub struct Pane {
     selection: Option<Selection>,
 }
 
+#[derive(Clone, Copy)]
 pub struct View {
     pub zoom: f32,
     /// The document point at the canvas's top-left corner.
@@ -227,112 +232,8 @@ impl View {
     }
 }
 
-/// This far from straight the sheet is straight, and two fingers must twist this
-/// far before they turn it, so that zooming doesn't.
+/// This far from straight the sheet is straight.
 const SNAP: f32 = 0.07;
-const TWIST: f32 = 0.2;
-
-/// Fingers moved the sheet by `by`, and zoomed and turned it around `at`.
-#[derive(Clone, Copy, Debug)]
-pub struct FingerMove {
-    pub fingers: usize,
-    pub at: Pos2,
-    pub by: Vec2,
-    pub zoom: f32,
-    pub turn: f32,
-}
-
-/// The fingers that came down on the canvas and are still there.
-#[derive(Default)]
-struct Fingers {
-    on: Vec<(egui::TouchId, Pos2)>,
-    /// How far they have twisted, and whether that turns the sheet yet.
-    twist: f32,
-    turning: bool,
-}
-
-impl Fingers {
-    fn lift(&mut self, id: egui::TouchId) {
-        self.on.retain(|f| f.0 != id);
-        if self.on.len() < 2 {
-            (self.twist, self.turning) = (0.0, false);
-        }
-    }
-
-    fn land(&mut self, id: egui::TouchId, at: Pos2) {
-        self.lift(id);
-        self.on.push((id, at));
-    }
-
-    /// Their middle, and how far out from it they are.
-    fn spread(&self) -> (Pos2, f32) {
-        let n = self.on.len().max(1) as f32;
-        let mid = (self.on.iter().fold(Vec2::ZERO, |a, f| a + f.1.to_vec2()) / n).to_pos2();
-        (mid, self.on.iter().map(|f| f.1.distance(mid)).sum::<f32>() / n)
-    }
-
-    fn slide(&mut self, id: egui::TouchId, to: Pos2) -> Option<FingerMove> {
-        let before = self.spread();
-        let old = self.on.clone();
-        self.on.iter_mut().find(|f| f.0 == id)?.1 = to;
-        let after = self.spread();
-        let zoom = if before.1 > 1.0 && after.1 > 1.0 { after.1 / before.1 } else { 1.0 };
-        let (sin, cos) = old.iter().zip(&self.on).fold((0.0, 0.0), |(s, c), (o, n)| {
-            let (a, b) = (o.1 - before.0, n.1 - after.0);
-            (s + a.x * b.y - a.y * b.x, c + a.dot(b))
-        });
-        let twist = sin.atan2(cos);
-        let turn = if self.turning { twist } else { 0.0 };
-        self.twist += twist;
-        self.turning |= self.twist.abs() > TWIST;
-        Some(FingerMove { fingers: self.on.len(), at: after.0, by: after.0 - before.0, zoom, turn })
-    }
-}
-
-/// Longest tap, in seconds, and how far a finger may slip in one.
-const TAP: f64 = 0.3;
-const SLIP: f32 = 16.0;
-
-/// Spots several fingers tapping the canvas together. It sees every touch, also
-/// those held back while the pen is near, so undoing works pen in hand.
-#[derive(Default)]
-struct Taps {
-    on: Vec<(egui::TouchId, Pos2)>,
-    since: f64,
-    most: usize,
-    spoiled: bool,
-}
-
-impl Taps {
-    fn land(&mut self, id: egui::TouchId, at: Pos2, now: f64, on_canvas: bool) {
-        self.on.retain(|f| f.0 != id);
-        if self.on.is_empty() {
-            *self = Self { since: now, ..Self::default() };
-        }
-        self.on.push((id, at));
-        self.most = self.most.max(self.on.len());
-        self.spoiled |= !on_canvas;
-    }
-
-    fn slide(&mut self, id: egui::TouchId, at: Pos2) {
-        self.spoiled |= self.on.iter().any(|f| f.0 == id && f.1.distance(at) > SLIP);
-    }
-
-    /// How many fingers tapped, once the last one is up.
-    fn lift(&mut self, id: egui::TouchId, now: f64) -> Option<usize> {
-        self.on.retain(|f| f.0 != id);
-        let n = self.on.is_empty().then_some(self.most).filter(|n| self.may_be(now) && *n <= 3);
-        if self.on.is_empty() {
-            self.most = 0;
-        }
-        n
-    }
-
-    /// This could still become a tap.
-    fn may_be(&self, now: f64) -> bool {
-        self.most >= 2 && !self.spoiled && now - self.since < TAP
-    }
-}
 
 #[derive(Clone, Debug)]
 pub enum Intent {
@@ -361,6 +262,10 @@ pub enum Intent {
     OpenExports,
     /// Pick a PDF to write on.
     OpenPdf,
+    /// Put a picture in the open note.
+    AddPicture,
+    /// Pick the pen's (or, true, the highlighter's) colour from anywhere on the screen.
+    PickColor(bool),
     /// Try again with this password.
     PdfPassword(PathBuf, String),
     Undo,
@@ -428,7 +333,10 @@ pub struct App {
     pub page: usize,
     pub gesture: Gesture,
     pub selection: Option<Selection>,
-    clipboard: Option<(Vec<Stroke>, Vec<TextBox>)>,
+    clipboard: Option<(Vec<Stroke>, Vec<TextBox>, Vec<doc::Picture>)>,
+    /// A picture being chosen for a note, and a colour being picked from the screen (for the highlighter: true).
+    picture_job: Option<(String, Receiver<Result<Option<(String, u32, u32)>, String>>)>,
+    colour_job: Option<(bool, Receiver<Result<Option<[u8; 4]>, String>>)>,
     pub editing: Option<(usize, usize)>,
     /// Counts text boxes opened for typing, so a new one gets the keyboard.
     pub edit_gen: u64,
@@ -456,11 +364,12 @@ pub struct App {
     pen_near: bool,
     last_pen: Option<Instant>,
     mouse_down: bool,
-    touch_down: bool,
-    rejected: Vec<egui::TouchId>,
-    touches: Vec<(egui::TouchDeviceId, egui::TouchId)>,
-    fingers: Fingers,
-    taps: Taps,
+    touches: Touches,
+    /// While touches on the sheet may still be a palm: the note, its view and undo count before them.
+    palm: Option<(String, View, u64)>,
+    /// How many times something was put on the undo list.
+    pushes: u64,
+    focused: bool,
     /// So many fingers just tapped the canvas.
     pub tap: Option<usize>,
     pub finger_moves: Vec<FingerMove>,
@@ -503,6 +412,8 @@ impl App {
             gesture: Gesture::None,
             selection: None,
             clipboard: None,
+            picture_job: None,
+            colour_job: None,
             editing: None,
             edit_gen: 0,
             undo: vec![],
@@ -526,11 +437,10 @@ impl App {
             pen_near: false,
             last_pen: None,
             mouse_down: false,
-            touch_down: false,
-            rejected: vec![],
-            touches: vec![],
-            fingers: Fingers::default(),
-            taps: Taps::default(),
+            touches: Touches::default(),
+            palm: None,
+            pushes: 0,
+            focused: true,
             tap: None,
             finger_moves: vec![],
             canvas_rect: egui::Rect::NOTHING,
@@ -567,7 +477,12 @@ impl App {
 
     /// How many fingers are on the canvas.
     pub fn fingers(&self) -> usize {
-        self.fingers.on.len()
+        self.touches.sheet_fingers()
+    }
+
+    /// A dialog is open over everything.
+    pub fn modal(&self) -> bool {
+        self.confirm.is_some() || self.rename.is_some() || self.palette_open || self.quit_ask || self.pdf_ask.is_some() || self.pick.is_some()
     }
 
     pub fn pen_ready(&self) -> bool {
@@ -582,6 +497,7 @@ impl App {
     }
 
     fn push_undo(&mut self, s: Step) {
+        self.pushes += 1;
         self.undo.push(s);
         if self.undo.len() > UNDO_DEPTH {
             self.undo.remove(0);
@@ -727,7 +643,7 @@ impl App {
 
     /// Something presses or scrolls here: if that's on the other note, it's the one in use now.
     fn aim(&mut self, ctx: &egui::Context, at: Pos2) {
-        let busy = !matches!(self.gesture, Gesture::None) || !self.fingers.on.is_empty() || self.samples.iter().any(|s| matches!(s.phase, Phase::Down | Phase::Move));
+        let busy = !matches!(self.gesture, Gesture::None) || self.touches.busy() || self.samples.iter().any(|s| matches!(s.phase, Phase::Down | Phase::Move));
         if !busy && self.other_rect.contains(at) && ctx.layer_id_at(at).is_none_or(|l| l.order == egui::Order::Background) {
             self.use_other();
         }
@@ -739,6 +655,50 @@ impl App {
             return;
         }
         self.pdf_job = Some(crate::pdf::open(self.ctx.clone(), self.lib.pdf_dir(), path, password));
+    }
+
+    /// A chosen picture goes in the middle of what's on screen, no bigger than most of it, and is selected to move and resize.
+    fn poll_picture(&mut self) {
+        let Some(r) = self.picture_job.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) else { return };
+        let note = self.picture_job.take().map(|j| j.0).unwrap_or_default();
+        match r {
+            Ok(None) => {}
+            Err(e) => self.toast(format!("Couldn't add the picture: {e}"), false),
+            Ok(Some(_)) if note != self.cur => self.toast("Another note was opened meanwhile; open it again and add the picture there", false),
+            Ok(Some((file, w, h))) => {
+                let vis = crate::canvas::on_screen(self);
+                let vis = if vis.is_positive() && vis.width().is_finite() { vis } else { egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(doc::PAGE_W, doc::PAGE_H)) };
+                let f = (vis.width() * 0.6 / w as f32).min(vis.height() * 0.6 / h as f32).min(1.0);
+                let r = egui::Rect::from_center_size(vis.center(), egui::vec2(w as f32 * f, h as f32 * f));
+                self.finish_edit();
+                self.snapshot_page(0);
+                let pg = &mut self.note_mut().pages[0];
+                pg.pictures.push(doc::Picture { file, rect: [r.min.x, r.min.y, r.width(), r.height()], px: w });
+                let i = pg.pictures.len() - 1;
+                self.selection = Some(Selection { page: 0, pictures: vec![i], ..Default::default() });
+                self.prefs.tool = Tool::Lasso;
+                self.changed();
+                self.toast("Drag the picture to move it, its round corner to resize it", true);
+            }
+        }
+    }
+
+    fn poll_colour(&mut self) {
+        let Some(r) = self.colour_job.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) else { return };
+        let marker = self.colour_job.take().is_some_and(|j| j.0);
+        match r {
+            Ok(Some(c)) => {
+                let p = &mut self.prefs;
+                if marker {
+                    (p.marker_custom, p.marker_color) = (c, c);
+                } else {
+                    (p.pen_custom, p.pen_color) = (c, c);
+                }
+                self.save_prefs();
+            }
+            Ok(None) => {}
+            Err(e) => self.toast(e, false),
+        }
     }
 
     /// Follows a PDF that is being opened.
@@ -988,6 +948,16 @@ impl App {
                 std::process::Command::new("xdg-open").arg(dir).spawn().ok();
             }
             Intent::OpenPdf => self.start_pdf(None, String::new()),
+            Intent::AddPicture => {
+                if self.picture_job.is_none() {
+                    self.picture_job = Some((self.cur.clone(), crate::pdf::pick_picture(self.ctx.clone(), self.lib.pdf_dir(), self.cur.clone())));
+                }
+            }
+            Intent::PickColor(marker) => {
+                if self.colour_job.is_none() {
+                    self.colour_job = Some((marker, pick_colour(self.ctx.clone())));
+                }
+            }
             Intent::PdfPassword(path, password) => self.start_pdf(Some(path), password),
             Intent::Undo => self.undo_redo(false),
             Intent::Redo => self.undo_redo(true),
@@ -1072,19 +1042,24 @@ impl App {
                     k += 1;
                     !sel.texts.contains(&(k - 1))
                 });
+                let mut k = 0;
+                pg.pictures.retain(|_| {
+                    k += 1;
+                    !sel.pictures.contains(&(k - 1))
+                });
                 self.changed();
             }
             Intent::Copy => {
                 if let Some(sel) = &self.selection {
                     let pg = &self.note().pages[sel.page];
-                    self.clipboard = Some((sel.strokes.iter().map(|&i| pg.strokes[i].clone()).collect(), sel.texts.iter().map(|&i| pg.texts[i].clone()).collect()));
+                    self.clipboard = Some((sel.strokes.iter().map(|&i| pg.strokes[i].clone()).collect(), sel.texts.iter().map(|&i| pg.texts[i].clone()).collect(), sel.pictures.iter().map(|&i| pg.pictures[i].clone()).collect()));
                 }
             }
             Intent::Paste | Intent::SelDuplicate => {
                 if matches!(intent, Intent::SelDuplicate) {
                     self.apply(Intent::Copy);
                 }
-                let Some((mut strokes, mut texts)) = self.clipboard.clone() else { return };
+                let Some((mut strokes, mut texts, mut pictures)) = self.clipboard.clone() else { return };
                 let page = if matches!(intent, Intent::SelDuplicate) { self.selection.as_ref().map(|s| s.page).unwrap_or(self.page) } else { self.page };
                 self.snapshot_page(page);
                 strokes.iter_mut().for_each(|s| s.translate(24.0, 24.0));
@@ -1092,10 +1067,12 @@ impl App {
                     t.pos[0] += 24.0;
                     t.pos[1] += 24.0;
                 });
+                pictures.iter_mut().for_each(|p| p.translate(24.0, 24.0));
                 let pg = &mut self.note_mut().pages[page];
-                let sel = Selection { page, strokes: (pg.strokes.len()..pg.strokes.len() + strokes.len()).collect(), texts: (pg.texts.len()..pg.texts.len() + texts.len()).collect() };
+                let sel = Selection { page, strokes: (pg.strokes.len()..pg.strokes.len() + strokes.len()).collect(), texts: (pg.texts.len()..pg.texts.len() + texts.len()).collect(), pictures: (pg.pictures.len()..pg.pictures.len() + pictures.len()).collect() };
                 pg.strokes.extend(strokes);
                 pg.texts.extend(texts);
+                pg.pictures.extend(pictures);
                 self.selection = Some(sel);
                 self.prefs.tool = Tool::Lasso;
                 self.changed();
@@ -1171,6 +1148,8 @@ impl App {
         let mut v: Vec<(String, Intent)> = vec![
             ("New note (Ctrl+N)".into(), Intent::NewNote(None)),
             ("Open a PDF to write on… (Ctrl+O)".into(), Intent::OpenPdf),
+            ("Put a picture in this note…".into(), Intent::AddPicture),
+            ("Pick the pen colour from the screen".into(), Intent::PickColor(false)),
             (if self.other.is_some() { "Close the second note" } else { "Two notes side by side" }.into(), Intent::ToggleSplit),
             ("New notebook… (Ctrl+Shift+N)".into(), Intent::NewNotebook),
             ("Pen (P)".into(), Intent::SetTool(Tool::Pen)),
@@ -1238,92 +1217,63 @@ impl App {
     }
 
     /// Sort this frame's input into pen, finger and mouse reports for the
-    /// canvas; drop touches of a resting palm while the pen is near; let egui
-    /// see the pen as a mouse so it can press buttons.
+    /// canvas. Touches are sorted in `touch.rs`, which also makes egui's mouse
+    /// from them; the toolkit's own mouse made from touches is dropped.
     fn sort_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        use egui::{Event, TouchPhase};
-        let palm = self.pen_recent();
+        use egui::Event;
         let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+        let mods = ctx.input(|i| i.modifiers);
+        self.touches.mods = mods;
         let mut out = Vec::with_capacity(raw.events.len());
-        // Pointer events egui makes from a touch follow the touch event.
-        let (mut tail, mut tail_dropped) = (0, false);
+        let mut todo = vec![];
+        // Losing the window loses its touches without their ends.
+        if raw.focused != self.focused {
+            self.focused = raw.focused;
+            if !raw.focused {
+                self.touches.reset(&mut todo);
+            }
+        }
+        let (later, tap) = self.touches.due(now);
+        out.extend(later);
+        self.tap = tap.or(self.tap);
+        if self.touches.settled(now) {
+            self.palm = None;
+        }
+        let pen_near = self.pen_recent();
+        let draws = self.prefs.finger_draws;
+        let mut echo: &[touch::Echo] = &[];
         for ev in std::mem::take(&mut raw.events) {
-            match &ev {
-                Event::Touch { device_id, id, phase, pos, .. } => {
-                    if *phase == TouchPhase::Start {
-                        self.aim(ctx, *pos);
-                    }
-                    match phase {
-                        TouchPhase::Start => self.touches.push((*device_id, *id)),
-                        TouchPhase::End | TouchPhase::Cancel => self.touches.retain(|t| t.1 != *id),
-                        TouchPhase::Move => {}
-                    }
-                    let drop = match phase {
-                        TouchPhase::Start if palm => {
-                            self.rejected.push(*id);
-                            true
-                        }
-                        TouchPhase::Start => false,
-                        TouchPhase::Move => self.rejected.contains(id),
-                        TouchPhase::End | TouchPhase::Cancel => {
-                            let had = self.rejected.contains(id);
-                            self.rejected.retain(|r| r != id);
-                            had
-                        }
-                    };
-                    match phase {
-                        TouchPhase::Start => {
-                            let on_canvas = self.canvas_rect.contains(*pos) && ctx.layer_id_at(*pos).is_none_or(|l| l.order == egui::Order::Background);
-                            self.taps.land(*id, *pos, now, on_canvas);
-                        }
-                        TouchPhase::Move => self.taps.slide(*id, *pos),
-                        TouchPhase::End => self.tap = self.taps.lift(*id, now).or(self.tap),
-                        TouchPhase::Cancel => {
-                            self.taps.spoiled = true;
-                            self.taps.lift(*id, now);
-                        }
-                    }
-                    match phase {
-                        TouchPhase::Start if !drop => {
-                            if self.canvas_rect.contains(*pos) && ctx.layer_id_at(*pos).is_none_or(|l| l.order == egui::Order::Background) {
-                                self.fingers.land(*id, *pos);
-                                // A second finger moves or taps, so the first wasn't drawing.
-                                if self.fingers.on.len() > 1 && matches!(self.gesture, Gesture::Draw { source: Source::Touch, .. } | Gesture::Lasso { source: Source::Touch, .. }) {
-                                    self.gesture = Gesture::None;
-                                }
-                            }
-                        }
-                        TouchPhase::Move if !drop => {
-                            let m = self.fingers.slide(*id, *pos);
-                            // A tap doesn't move the sheet.
-                            if !self.taps.may_be(now) {
-                                self.finger_moves.extend(m);
-                            }
-                        }
-                        TouchPhase::Start | TouchPhase::Move => {}
-                        TouchPhase::End | TouchPhase::Cancel => self.fingers.lift(*id),
-                    }
-                    tail = 2;
-                    tail_dropped = drop;
-                    if !drop {
-                        out.push(ev);
-                    }
+            if let Some((first, rest)) = echo.split_first() {
+                if first.fits(&ev) {
+                    echo = rest;
                     continue;
                 }
-                Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone if tail > 0 => {
-                    tail -= 1;
-                    if tail_dropped {
-                        continue;
+                // A release only comes when the toolkit knew where the touch was.
+                if *first == touch::Echo::Release && rest.first().is_some_and(|e| e.fits(&ev)) {
+                    echo = &rest[1..];
+                    continue;
+                }
+                echo = &[];
+            }
+            match &ev {
+                Event::Touch { id, phase, pos, .. } => {
+                    echo = self.touches.echo(*id, *phase);
+                    if *phase == egui::TouchPhase::Start {
+                        self.aim(ctx, *pos);
                     }
-                    self.pointer_sample(&ev, Source::Touch);
+                    let on_sheet = !self.modal() && self.canvas_rect.contains(*pos) && ctx.layer_id_at(*pos).is_none_or(|l| l.order == egui::Order::Background);
+                    let grab = on_sheet && *phase == egui::TouchPhase::Start && crate::canvas::grabbable(self, *pos);
+                    let outs = self.touches.touch(*id, *phase, *pos, now, on_sheet, pen_near, draws, grab);
+                    todo.extend(outs);
+                    continue;
                 }
                 Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone => {
-                    // A pen the compositor also sends as a mouse is already handled below.
                     if let Event::PointerButton { pos, pressed: true, .. } = &ev {
                         self.aim(ctx, *pos);
                     }
+                    // A pen the compositor also sends as a mouse is already handled below.
                     let release = matches!(ev, Event::PointerButton { pressed: false, .. }) && self.mouse_down;
-                    if self.pen_near && palm && self.pen_ready() && !release {
+                    if self.pen_near && pen_near && self.pen_ready() && !release {
                         continue;
                     }
                     self.pointer_sample(&ev, Source::Mouse);
@@ -1343,30 +1293,13 @@ impl App {
         }
         if let Some(rx) = self.pen.as_ref().map(|p| &p.rx) {
             let zoom = ctx.zoom_factor();
-            let mods = ctx.input(|i| i.modifiers);
             let evs: Vec<pen::PenEvent> = rx.try_iter().collect();
             for e in evs {
                 self.pen_seen = true;
-                // The pen wins over a palm that touched down before it came near.
-                // egui has seen it come down, so it's told that it's gone.
-                for (device_id, id) in &self.touches {
-                    if !self.rejected.contains(id) {
-                        self.rejected.push(*id);
-                        out.push(Event::Touch { device_id: *device_id, id: *id, phase: TouchPhase::Cancel, pos: Pos2::ZERO, force: None });
-                    }
+                // The pen is here: touches on the sheet were a palm, and what they just did goes.
+                if self.touches.pen(now, &mut todo) {
+                    self.palm_revert();
                 }
-                self.fingers = Fingers::default();
-                self.finger_moves.clear();
-                if std::mem::take(&mut self.touch_down) {
-                    // Let go away from everything, so it doesn't press a button.
-                    let pos = egui::pos2(-1e4, -1e4);
-                    out.push(Event::PointerMoved(pos));
-                    out.push(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: mods });
-                }
-                if matches!(self.gesture, Gesture::Draw { source: Source::Touch, .. } | Gesture::Erase { source: Source::Touch, .. } | Gesture::Lasso { source: Source::Touch, .. } | Gesture::Move { source: Source::Touch, .. }) {
-                    self.gesture = Gesture::None;
-                }
-                self.taps.spoiled |= matches!(e.phase, Phase::Down | Phase::Move);
                 self.pen_near = e.phase != Phase::Leave;
                 self.last_pen = Some(Instant::now());
                 let pos = egui::pos2(e.x / zoom, e.y / zoom);
@@ -1378,12 +1311,43 @@ impl App {
                 out.extend(pen::as_pointer(&e, zoom, mods));
             }
         }
+        for o in todo {
+            match o {
+                touch::Out::Egui(e) => out.push(e),
+                touch::Out::Draw(phase, pos) => self.samples.push(Sample { phase, pos, pressure: 0.5, source: Source::Touch, eraser: false }),
+                touch::Out::Move(m) => self.finger_moves.push(m),
+                touch::Out::Mark => self.palm = Some((self.cur.clone(), self.view, self.pushes)),
+                touch::Out::Stop => {
+                    self.finger_moves.clear();
+                    self.samples.retain(|s| s.source != Source::Touch);
+                    if self.gesture.source() == Some(Source::Touch) {
+                        self.gesture = Gesture::None;
+                    }
+                }
+            }
+        }
         raw.events = out;
+    }
+
+    /// The touches since the mark were a palm: take back what they did to the open note.
+    fn palm_revert(&mut self) {
+        let Some((note, view, pushes)) = self.palm.take() else { return };
+        self.finger_moves.clear();
+        if note != self.cur {
+            return;
+        }
+        for _ in 0..self.pushes.saturating_sub(pushes) {
+            self.undo_redo(false);
+        }
+        // What was undone isn't to come back with redo.
+        self.redo.truncate(self.redo.len().saturating_sub(self.pushes.saturating_sub(pushes) as usize));
+        self.view = view;
+        self.keep_turn();
     }
 
     fn pointer_sample(&mut self, ev: &egui::Event, source: Source) {
         use egui::{Event, PointerButton};
-        let down = if source == Source::Touch { &mut self.touch_down } else { &mut self.mouse_down };
+        let down = &mut self.mouse_down;
         let s = |phase, pos| Sample { phase, pos, pressure: 0.5, source, eraser: false };
         let sample = match ev {
             Event::PointerMoved(p) => Some(s(if *down { Phase::Move } else { Phase::Hover }, *p)),
@@ -1414,6 +1378,28 @@ fn quarter_turns(angle: f32) -> u32 {
     if (angle - q * FRAC_PI_2).abs() < 0.01 { q.rem_euclid(4.0) as u32 } else { 0 }
 }
 
+/// Picks a colour anywhere on the screen with hyprpicker, in the background.
+fn pick_colour(ctx: egui::Context) -> Receiver<Result<Option<[u8; 4]>, String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let r = match std::process::Command::new("hyprpicker").args(["--format=hex", "--no-fancy"]).output() {
+            Err(_) => Err("No screen colour picker here: install hyprpicker to pick colours from the screen".to_string()),
+            // Nothing printed: it was cancelled.
+            Ok(o) => Ok(parse_hex(&String::from_utf8_lossy(&o.stdout))),
+        };
+        tx.send(r).ok();
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// `#rrggbb` as an opaque colour.
+fn parse_hex(s: &str) -> Option<[u8; 4]> {
+    let h = s.trim().trim_start_matches('#');
+    let v = u32::from_str_radix(h.get(..6)?, 16).ok()?;
+    (h.len() == 6).then_some([(v >> 16) as u8, (v >> 8) as u8, v as u8, 255])
+}
+
 fn export_dir() -> PathBuf {
     crate::home().join("Documents").join("Oxinotes")
 }
@@ -1441,8 +1427,11 @@ impl eframe::App for App {
             }
         }
         self.poll_pdf();
+        self.poll_picture();
+        self.poll_colour();
         self.pdf.borrow_mut().tidy(ctx);
-        ctx.request_repaint_after(Duration::from_secs(2));
+        // A tap waits a moment, in case the pen comes and shows it was a palm.
+        ctx.request_repaint_after(if self.touches.waiting() { Duration::from_millis(60) } else { Duration::from_secs(2) });
         self.screenshot(ctx);
     }
 
@@ -1463,6 +1452,7 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::touch::Fingers;
     use egui::{pos2, vec2, TouchId};
 
     #[test]
@@ -1492,23 +1482,9 @@ mod tests {
     }
 
     #[test]
-    fn finger_taps() {
-        let p = |k: u64| pos2(100.0 * k as f32, 200.0);
-        // Lands so many fingers, slides the last one and lifts them after a while.
-        let tap = |n: u64, slide: f32, secs: f64, on_canvas: bool| {
-            let mut t = Taps::default();
-            (1..=n).for_each(|k| t.land(TouchId(k), p(k), 5.0, on_canvas));
-            t.slide(TouchId(n), p(n) + vec2(slide, 0.0));
-            (1..=n).filter_map(|k| t.lift(TouchId(k), 5.0 + secs)).last()
-        };
-        assert_eq!((tap(2, 3.0, 0.15, true), tap(3, 0.0, 0.2, true)), (Some(2), Some(3)));
-        assert_eq!((tap(1, 0.0, 0.1, true), tap(4, 0.0, 0.1, true)), (None, None));
-        assert_eq!((tap(2, 40.0, 0.15, true), tap(2, 0.0, 0.8, true), tap(2, 0.0, 0.1, false)), (None, None, None), "a pinch, a long hold, off the sheet");
-        // The next tap counts again after a spoiled one.
-        let mut t = Taps { spoiled: true, ..Taps::default() };
-        t.land(TouchId(1), p(1), 9.0, true);
-        t.land(TouchId(2), p(2), 9.05, true);
-        assert_eq!((t.lift(TouchId(2), 9.1), t.lift(TouchId(1), 9.12)), (None, Some(2)));
+    fn picked_colours() {
+        assert_eq!(parse_hex("#1A2b3C\n"), Some([0x1a, 0x2b, 0x3c, 255]));
+        assert_eq!((parse_hex(""), parse_hex("#12345"), parse_hex("nope!!")), (None, None, None));
     }
 
     #[test]

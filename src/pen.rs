@@ -97,6 +97,15 @@ mod linux {
     const BTN_STYLUS: u32 = 0x14b;
     const BTN_STYLUS2: u32 = 0x14c;
 
+    /// With OXINOTES_PEN_LOG set, what the compositor says about the pen goes to the
+    /// standard error, to see what a pen sends (which end, which button).
+    fn log(what: std::fmt::Arguments) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("OXINOTES_PEN_LOG").is_some()) {
+            eprintln!("oxinotes pen: {what}");
+        }
+    }
+
     #[derive(Default)]
     struct Tool {
         eraser_end: bool,
@@ -284,6 +293,7 @@ mod linux {
 
     impl Dispatch<ZwpTabletSeatV2, ()> for State {
         fn event(state: &mut Self, _: &ZwpTabletSeatV2, event: zwp_tablet_seat_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            log(format_args!("seat: {event:?}"));
             if let zwp_tablet_seat_v2::Event::ToolAdded { id } = event {
                 state.tools.insert(id.id(), Tool::default());
             }
@@ -297,7 +307,9 @@ mod linux {
     }
 
     impl Dispatch<ZwpTabletV2, ()> for State {
-        fn event(_: &mut Self, _: &ZwpTabletV2, _: <ZwpTabletV2 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(_: &mut Self, tablet: &ZwpTabletV2, event: <ZwpTabletV2 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            log(format_args!("tablet {}: {event:?}", tablet.id()));
+        }
     }
 
     impl Dispatch<ZwpTabletPadV2, ()> for State {
@@ -329,6 +341,9 @@ mod linux {
         fn event(state: &mut Self, tool: &ZwpTabletToolV2, event: zwp_tablet_tool_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
             use zwp_tablet_tool_v2::Event as E;
             let id = tool.id();
+            if !matches!(event, E::Motion { .. } | E::Pressure { .. } | E::Frame { .. } | E::Tilt { .. } | E::Distance { .. }) {
+                log(format_args!("tool {id}: {event:?}"));
+            }
             // A pen that goes away says so at once, or its palm rejection would stay on.
             if matches!(event, E::Removed | E::ProximityOut) {
                 let t = state.tools.entry(id.clone()).or_default();

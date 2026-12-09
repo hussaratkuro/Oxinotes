@@ -421,12 +421,18 @@ fn toolbar(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
         if save.clicked() {
             out.push(Intent::Save);
         }
+        if bar_icon(ui, "\u{f044}", true, false, pal, "New note (Ctrl+N)").clicked() {
+            out.push(Intent::NewNote(None));
+        }
         ui.add_space(6.0);
         let tip = "Open a PDF to write on (Ctrl+O)";
         // With its name where there's room.
         let pdf = if wide { ui.add(primary("\u{f1c1}  Open PDF", pal).min_size(vec2(0.0, 32.0))).on_hover_text(tip) } else { bar_icon(ui, "\u{f1c1}", true, false, pal, tip) };
         if pdf.clicked() {
             out.push(Intent::OpenPdf);
+        }
+        if bar_icon(ui, "\u{f03e}", true, false, pal, "Put a picture in this note").clicked() {
+            out.push(Intent::AddPicture);
         }
     });
     ui.scope_builder(UiBuilder::new().max_rect(full).layout(Layout::right_to_left(Align::Center)), |ui| {
@@ -437,9 +443,6 @@ fn toolbar(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
                 out.push(Intent::ToggleTools);
             }
             ui.add_space(4.0);
-        }
-        if bar_icon(ui, "\u{f044}", true, false, pal, "New note (Ctrl+N)").clicked() {
-            out.push(Intent::NewNote(None));
         }
         if bar_icon(ui, "\u{f24d}", true, app.other.is_some(), pal, if app.other.is_some() { "Close the second note" } else { "Two notes side by side" }).clicked() {
             out.push(Intent::ToggleSplit);
@@ -671,8 +674,13 @@ fn tool_palette(app: &mut App, ctx: &egui::Context, canvas: Rect, pal: &Palette,
                         ui.painter().line_segment([sep.center_top(), sep.center_bottom()], Stroke::new(1.0, pal.surface2));
                         let p = &mut app.prefs;
                         match p.tool {
-                            Tool::Pen | Tool::Text => save |= colors(ui, &mut p.pen_color, &mut p.pen_custom, &PEN_COLORS, pal),
-                            Tool::Marker => save |= colors(ui, &mut p.marker_color, &mut p.marker_custom, &MARKER_COLORS, pal),
+                            Tool::Pen | Tool::Text | Tool::Marker => {
+                                let marker = p.tool == Tool::Marker;
+                                save |= if marker { colors(ui, &mut p.marker_color, &mut p.marker_custom, &MARKER_COLORS, pal) } else { colors(ui, &mut p.pen_color, &mut p.pen_custom, &PEN_COLORS, pal) };
+                                if round_button(ui, "\u{f1fb}", true, pal, "Pick a colour from anywhere on the screen") {
+                                    out.push(Intent::PickColor(marker));
+                                }
+                            }
                             Tool::Eraser => {
                                 if chip(ui, "Pixel eraser", !p.erase_whole, pal, "Erase only where you rub") && p.erase_whole {
                                     out.push(Intent::ToggleEraseWhole);

@@ -16,7 +16,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 const PX: f32 = 96.0 / 72.0;
 /// Picture pixels per sheet pixel: 240 dpi.
 // fixed resolution, soft beyond about 2x zoom; keep the PDF and render per zoom if that matters.
-const SCALE: f32 = 2.5;
+pub const SCALE: f32 = 2.5;
 const MAX_SIDE: f32 = 4096.0;
 
 pub enum Msg {
@@ -98,12 +98,17 @@ fn import(path: &Path, password: &str, id: &str, dir: &Path, progress: &dyn Fn(u
     if out.is_empty() { Err(Error::Other("it has no pages".into())) } else { Ok(out) }
 }
 
-/// A picture's size and its compressed pixels as they are in the PNG, which is
-/// also how a PDF stores them.
-pub fn png_parts(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+/// A picture's size, colours per pixel and its compressed pixels as they are in
+/// the PNG, which is also how a PDF stores them.
+pub fn png_parts(bytes: &[u8]) -> Option<(u32, u32, u8, Vec<u8>)> {
     let be = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-    // 8-bit RGB, not interlaced: what `import` writes.
-    if bytes.get(12..16)? != b"IHDR" || bytes.get(24..29)? != [8, 2, 0, 0, 0] {
+    // 8-bit RGB or grey, not interlaced: what `import` and `picture_parts` write.
+    let colors = match bytes.get(24..29)? {
+        [8, 2, 0, 0, 0] => 3,
+        [8, 0, 0, 0, 0] => 1,
+        _ => return None,
+    };
+    if bytes.get(12..16)? != b"IHDR" {
         return None;
     }
     let (w, h) = (be(16)?, be(20)?);
@@ -116,7 +121,53 @@ pub fn png_parts(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         }
         at += len + 12;
     }
-    Some((w, h, data))
+    Some((w, h, colors, data))
+}
+
+/// A PNG as quickly made as it is read back.
+fn png(pixels: &[u8], w: u32, h: u32, kind: image::ExtendedColorType) -> Option<Vec<u8>> {
+    let mut out = vec![];
+    PngEncoder::new_with_quality(&mut out, CompressionType::Default, FilterType::Adaptive).write_image(pixels, w, h, kind).ok()?;
+    Some(out)
+}
+
+/// A picture put in a note, for a PDF: its size, its colours compressed, and how
+/// see-through it is (none when it's solid).
+pub fn picture_parts(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>, Option<Vec<u8>>)> {
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    let colour: Vec<u8> = img.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let alpha: Vec<u8> = img.pixels().map(|p| p[3]).collect();
+    let (_, _, _, colour) = png_parts(&png(&colour, w, h, image::ExtendedColorType::Rgb8)?)?;
+    let alpha = if alpha.iter().all(|&a| a == 255) { None } else { Some(png_parts(&png(&alpha, w, h, image::ExtendedColorType::L8)?)?.3) };
+    Some((w, h, colour, alpha))
+}
+
+/// Longest side a picture is kept at.
+const PICTURE_SIDE: u32 = 2048;
+
+/// Asks for a picture and copies it into `store`/`note`, as a PNG no larger than
+/// it needs to be. Sends its file (inside `store`) and size in pixels, or nothing
+/// when no picture was chosen.
+pub fn pick_picture(ctx: egui::Context, store: PathBuf, note: String) -> Receiver<Result<Option<(String, u32, u32)>, String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let r = (|| {
+            let Some(path) = rfd::FileDialog::new().set_title("Put a picture in the note").add_filter("Pictures", &["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"]).pick_file() else { return Ok(None) };
+            let img = image::open(&path).map_err(|e| format!("it can't be read ({e})"))?;
+            let img = if img.width().max(img.height()) > PICTURE_SIDE { img.thumbnail(PICTURE_SIDE, PICTURE_SIDE) } else { img };
+            let img = img.into_rgba8();
+            let name = format!("pic-{}.png", crate::doc::new_id());
+            let dir = store.join(&note);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let bytes = png(&img, img.width(), img.height(), image::ExtendedColorType::Rgba8).ok_or("it couldn't be stored")?;
+            std::fs::write(dir.join(&name), bytes).map_err(|e| e.to_string())?;
+            Ok(Some((format!("{note}/{name}"), img.width(), img.height())))
+        })();
+        tx.send(r).ok();
+        ctx.request_repaint();
+    });
+    rx
 }
 
 enum Tex {
@@ -162,10 +213,10 @@ impl Textures {
         self.map.retain(|_, (t, used)| matches!(t, Tex::Loading) || now.saturating_sub(*used) < 20);
     }
 
-    /// The picture of a page `full` sheet pixels wide, shown `shown` screen pixels wide.
-    pub fn get(&mut self, ctx: &egui::Context, file: &str, full: f32, shown: f32) -> Shown {
+    /// A picture `native` pixels wide, shown `shown` screen pixels wide.
+    pub fn get(&mut self, ctx: &egui::Context, file: &str, native: f32, shown: f32) -> Shown {
         let now = ctx.cumulative_pass_nr();
-        let level = (full * SCALE / shown.max(1.0)).log2().floor().clamp(0.0, (LEVELS - 1) as f32) as u8;
+        let level = (native / shown.max(1.0)).log2().floor().clamp(0.0, (LEVELS - 1) as f32) as u8;
         let key = (file.to_string(), level);
         if !self.map.contains_key(&key) && self.loading < 3 {
             self.loading += 1;
@@ -173,9 +224,9 @@ impl Textures {
             let (path, tx, ctx) = (self.store.join(file), self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
                 let img = image::open(path).ok().map(|i| {
-                    let i = i.into_rgb8();
+                    let i = i.into_rgba8();
                     let i = if level == 0 { i } else { image::imageops::thumbnail(&i, (i.width() >> level).max(1), (i.height() >> level).max(1)) };
-                    ColorImage::from_rgb([i.width() as usize, i.height() as usize], &i)
+                    ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i)
                 });
                 tx.send((key, img)).ok();
                 ctx.request_repaint();

@@ -9,6 +9,7 @@ mod pdf;
 mod pen;
 mod tablet;
 mod theme;
+mod touch;
 mod views;
 
 use std::path::PathBuf;
