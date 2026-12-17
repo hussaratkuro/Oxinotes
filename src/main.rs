@@ -7,6 +7,7 @@ mod canvas;
 mod doc;
 mod pdf;
 mod pen;
+mod sysfont;
 mod tablet;
 mod theme;
 mod touch;
